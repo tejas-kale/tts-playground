@@ -1,61 +1,22 @@
-# Python
+# Python-generated files
 __pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
+*.py[oc]
 build/
-develop-eggs/
 dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
 wheels/
-share/python-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
-MANIFEST
+*.egg-info
 
 # Virtual environments
-venv/
-env/
-ENV/
-env.bak/
-venv.bak/
+.venv
 
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
+# Testing & OS
+.pytest_cache/
 .DS_Store
 
-# Testing
-.pytest_cache/
-.coverage
-htmlcov/
-.tox/
-
-# Environment variables
+# Local secrets & generated audio takes
 .env
 .env.local
-
-# Audio files
+.sesskey
+.cache/
 *.wav
 *.mp3
-*.flac
-*.ogg
-
-# Temporary files
-*.tmp
-.temp_chunks/
-
-# Distribution
-*.whl
