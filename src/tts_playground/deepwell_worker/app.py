@@ -51,6 +51,7 @@ def create_worker_app(
     *,
     model_loader: Callable[[str], Any] | None = None,
     cache_clear_fn: Callable[[], None] | None = None,
+    sleep_inhibitor: Any | None = None,
     mlx_available_fn: Callable[[], bool] | None = None,
     ffmpeg_available_fn: Callable[[], bool] | None = None,
 ) -> FastAPI:
@@ -66,6 +67,7 @@ def create_worker_app(
     manager = JobManager(
         config=cfg,
         synthesizer=synthesizer,
+        sleep_inhibitor=sleep_inhibitor,
     )
 
     def _require_job(job_id: str) -> JobRecord:

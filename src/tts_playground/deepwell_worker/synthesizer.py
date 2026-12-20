@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 import inspect
 import sys
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -13,6 +15,7 @@ from tts_playground.deepwell_worker.audio import floats_to_wav_bytes, inject_sen
 from tts_playground.deepwell_worker.config import WorkerConfig
 
 DEFAULT_MLX_SAMPLE_RATE = 44100
+_BYTES_PER_MIB = 1024 * 1024
 
 
 def is_mlx_available() -> bool:
@@ -53,6 +56,49 @@ def clear_mlx_cache() -> None:
     metal_clear = getattr(metal, "clear_cache", None) if metal is not None else None
     if callable(metal_clear):
         metal_clear()
+
+
+def set_mlx_cache_limit(limit_bytes: int) -> None:
+    """Cap MLX's Metal buffer cache size if mlx.core is loaded."""
+    mx = sys.modules.get("mlx.core")
+    if mx is None:
+        return
+
+    set_limit_fn = getattr(mx, "set_cache_limit", None)
+    if callable(set_limit_fn):
+        set_limit_fn(limit_bytes)
+        return
+
+    metal = getattr(mx, "metal", None)
+    metal_set_limit = getattr(metal, "set_cache_limit", None) if metal is not None else None
+    if callable(metal_set_limit):
+        metal_set_limit(limit_bytes)
+
+
+def get_mlx_memory_mb() -> tuple[float, float] | None:
+    """Return (active_mb, peak_mb) from mlx.core if available, else None."""
+    mx = sys.modules.get("mlx.core")
+    if mx is None:
+        return None
+
+    metal = getattr(mx, "metal", None)
+    active_fn = getattr(mx, "get_active_memory", None) or (
+        getattr(metal, "get_active_memory", None) if metal is not None else None
+    )
+    peak_fn = getattr(mx, "get_peak_memory", None) or (
+        getattr(metal, "get_peak_memory", None) if metal is not None else None
+    )
+    if not (callable(active_fn) and callable(peak_fn)):
+        return None
+
+    return float(active_fn()) / _BYTES_PER_MIB, float(peak_fn()) / _BYTES_PER_MIB
+
+
+def _reset_codec_streaming_state(model: Any) -> None:
+    codec = getattr(model, "codec", None)
+    reset_fn = getattr(codec, "reset_streaming_state", None) if codec is not None else None
+    if callable(reset_fn):
+        reset_fn()
 
 
 def _seed_mlx(seed: int | None) -> None:
@@ -123,22 +169,42 @@ class FishDramaSynthesizer:
     ) -> None:
         self._model_loader = model_loader or default_model_loader
         self._cache_clear_fn = cache_clear_fn or clear_mlx_cache
+        self._lock = threading.RLock()
         self._model_cache: dict[str, Any] = {}
 
     def _get_model(self, model_id: str) -> Any:
-        cached = self._model_cache.get(model_id)
-        if cached is not None:
-            return cached
+        with self._lock:
+            cached = self._model_cache.get(model_id)
+            if cached is not None:
+                return cached
         print(f"[deepwell-worker] Loading model {model_id}...", flush=True)
         started = time.monotonic()
         model = self._model_loader(model_id)
         elapsed = time.monotonic() - started
         print(f"[deepwell-worker] Loaded model {model_id} in {elapsed:.2f}s", flush=True)
-        self._model_cache[model_id] = model
+        with self._lock:
+            self._model_cache[model_id] = model
         return model
 
     def clear_cache(self) -> None:
         self._cache_clear_fn()
+
+    def unload_models(self) -> bool:
+        """Drop all cached models, run GC, and clear the MLX GPU cache."""
+        with self._lock:
+            if not self._model_cache:
+                return False
+            model_ids = list(self._model_cache.keys())
+            self._model_cache.clear()
+        gc.collect()
+        self._cache_clear_fn()
+        mem = get_mlx_memory_mb()
+        mem_part = f" (mlx active={mem[0]:.1f} MB, peak={mem[1]:.1f} MB)" if mem is not None else ""
+        print(
+            f"[deepwell-worker] Unloaded idle model(s) {', '.join(model_ids)}{mem_part}",
+            flush=True,
+        )
+        return True
 
     def synthesize_paragraph(self, paragraph: str, config: WorkerConfig) -> list[bytes]:
         """Render one paragraph into a list of WAV chunks (one per model chunk)."""
@@ -148,6 +214,7 @@ class FishDramaSynthesizer:
             else paragraph
         )
         model = self._get_model(config.fish_model_id)
+        set_mlx_cache_limit(config.mlx_cache_limit_mb * _BYTES_PER_MIB)
         _seed_mlx(config.seed)
         kwargs = _build_generate_kwargs(model, prompt, config)
         sample_rate = int(
@@ -155,6 +222,10 @@ class FishDramaSynthesizer:
         )
 
         chunk_wavs: list[bytes] = []
+        output: Any = None
+        results: list[Any] | None = None
+        item: Any = None
+        chunk_audio: Any = None
         try:
             output = model.generate(**kwargs)
             results = (
@@ -173,7 +244,21 @@ class FishDramaSynthesizer:
                 sr = item_sr if isinstance(item_sr, int) and item_sr > 0 else sample_rate
                 chunk_wavs.append(floats_to_wav_bytes(samples, sample_rate=sr))
         finally:
-            self._cache_clear_fn()
+            chunk_audio = None
+            item = None
+            results = None
+            output = None
+            try:
+                _reset_codec_streaming_state(model)
+            finally:
+                self._cache_clear_fn()
+                gc.collect()
+                mem = get_mlx_memory_mb()
+                if mem is not None:
+                    print(
+                        f"[deepwell-worker] MLX memory: active={mem[0]:.1f} MB, peak={mem[1]:.1f} MB",
+                        flush=True,
+                    )
 
         if not chunk_wavs:
             raise RuntimeError(
