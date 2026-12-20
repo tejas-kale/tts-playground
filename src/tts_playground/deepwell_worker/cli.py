@@ -49,7 +49,7 @@ def main(argv: list[str] | None = None) -> None:
         )
 
     app = create_worker_app(config)
-    print(f"Starting Deepwell local TTS worker at http://{config.host}:{config.port}")
+    print(f"Starting Deepwell local TTS worker at http://{config.host}:{config.port}", flush=True)
     uvicorn.run(app, host=config.host, port=config.port, reload=False)
 
 
