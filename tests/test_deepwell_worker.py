@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import math
+import re
 import subprocess
 import tempfile
 import threading
@@ -13,6 +14,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from starlette.testclient import TestClient
 
@@ -654,27 +656,117 @@ class TestDeepwellWorkerJobLifecycle(_WorkerTestBase):
                 release_cancel_para.set()
                 self.assertEqual(_wait_for_job(client, cancel_id)["status"], "cancelled")
 
-        output = buf.getvalue()
-        self.assertIn("Loading model", output)
-        self.assertIn("Loaded model", output)
-        self.assertIn(cfg.fish_model_id, output)
-        self.assertIn(ok_id, output)
-        self.assertIn("log-item-1", output)
-        self.assertIn("My Essay", output)
-        self.assertIn("queued", output)
-        self.assertIn("started", output)
-        self.assertIn("paragraph 1/2", output)
-        self.assertIn("paragraph 2/2", output)
-        self.assertIn("encoding", output)
-        self.assertIn("mp3", output)
-        self.assertIn("bytes", output)
-        self.assertIn(fail_id, output)
-        self.assertIn("failed", output)
-        self.assertIn("synthesis exploded", output)
+        lines = buf.getvalue().splitlines()
+        self.assertTrue(
+            any(f"Loading model {cfg.fish_model_id}" in line for line in lines),
+            msg=lines,
+        )
+        self.assertTrue(
+            any(
+                f"Loaded model {cfg.fish_model_id}" in line and re.search(r"in \d+\.\d+s", line)
+                for line in lines
+            ),
+            msg=lines,
+        )
 
-        cancel_output = cancel_buf.getvalue()
-        self.assertIn(cancel_id, cancel_output)
-        self.assertIn("cancelled", cancel_output)
+        ok_lines = [line for line in lines if ok_id in line]
+        self.assertTrue(
+            any(
+                "queued" in line
+                and "item_id=log-item-1" in line
+                and "My Essay" in line
+                and "paragraphs=2" in line
+                for line in ok_lines
+            ),
+            msg=ok_lines,
+        )
+        self.assertTrue(
+            any(
+                "started" in line
+                and "item_id=log-item-1" in line
+                and "My Essay" in line
+                and "paragraphs=2" in line
+                for line in ok_lines
+            ),
+            msg=ok_lines,
+        )
+        self.assertTrue(
+            any("paragraph 1/2" in line and re.search(r"in \d+\.\d+s", line) for line in ok_lines),
+            msg=ok_lines,
+        )
+        self.assertTrue(
+            any("paragraph 2/2" in line and re.search(r"in \d+\.\d+s", line) for line in ok_lines),
+            msg=ok_lines,
+        )
+        self.assertTrue(
+            any("encoding started" in line and "codec=mp3" in line for line in ok_lines),
+            msg=ok_lines,
+        )
+        self.assertTrue(
+            any(
+                "encoding finished" in line
+                and "codec=mp3" in line
+                and re.search(r"duration=\d+\.\d+s", line)
+                and re.search(r"size=\d+ bytes", line)
+                for line in ok_lines
+            ),
+            msg=ok_lines,
+        )
+
+        fail_lines = [line for line in lines if fail_id in line]
+        self.assertTrue(
+            any("failed" in line and "synthesis exploded" in line for line in fail_lines),
+            msg=fail_lines,
+        )
+
+        cancel_lines = [line for line in cancel_buf.getvalue().splitlines() if cancel_id in line]
+        self.assertTrue(
+            any("cancelled" in line for line in cancel_lines),
+            msg=cancel_lines,
+        )
+
+    def test_job_completes_and_serves_audio_when_duration_probe_returns_none(self) -> None:
+        class FastModel:
+            sample_rate = 44100
+
+            def generate(self, text: str, **kwargs):
+                yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.2)), sample_rate=44100)
+
+        buf = io.StringIO()
+        cfg = self._config(sentence_cue_enabled=False, output_codec="mp3")
+        app = create_worker_app(
+            cfg,
+            model_loader=lambda model_id: FastModel(),
+            mlx_available_fn=lambda: True,
+            ffmpeg_available_fn=lambda: True,
+        )
+        with (
+            mock.patch(
+                "tts_playground.deepwell_worker.jobs.probe_audio_duration_seconds",
+                return_value=None,
+            ),
+            contextlib.redirect_stdout(buf),
+            TestClient(app) as client,
+        ):
+            resp = client.post(
+                "/jobs",
+                json={"item_id": "no-ffprobe", "paragraphs": ["Hello world."]},
+            )
+            self.assertEqual(resp.status_code, 202)
+            job_id = resp.json()["job_id"]
+            job = _wait_for_job(client, job_id)
+            self.assertEqual(job["status"], "completed")
+            self.assertEqual(job["state"], "completed")
+            self.assertIsNone(job["audio"]["duration_seconds"])
+            audio_resp = client.get(job["audio_url"])
+            self.assertEqual(audio_resp.status_code, 200)
+            self.assertGreater(len(audio_resp.content), 0)
+
+        lines = [line for line in buf.getvalue().splitlines() if job_id in line]
+        self.assertTrue(
+            any("encoding finished" in line and "duration=unknown" in line for line in lines),
+            msg=lines,
+        )
 
 
 class TestDeepwellWorkerConfig(unittest.TestCase):

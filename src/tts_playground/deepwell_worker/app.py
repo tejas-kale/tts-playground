@@ -165,14 +165,17 @@ def create_worker_app(
 
     @app.get("/jobs/{job_id}")
     def get_job(job_id: str) -> dict[str, Any]:
-        return _require_job(job_id).to_status_dict()
+        status = manager.get_status(job_id)
+        if status is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return status
 
     @app.delete("/jobs/{job_id}")
     def cancel_job(job_id: str) -> dict[str, Any]:
-        record = manager.cancel(job_id)
-        if record is None:
+        status = manager.cancel(job_id)
+        if status is None:
             raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
-        return record.to_status_dict()
+        return status
 
     @app.get("/jobs/{job_id}/audio")
     def download_stitched_audio(job_id: str) -> Response:
