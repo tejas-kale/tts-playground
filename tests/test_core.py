@@ -119,6 +119,83 @@ class TestGoogleAIProvider(unittest.TestCase):
         self.assertEqual(gen_cfg["responseModalities"], ["AUDIO"])
         self.assertIn("speechConfig", gen_cfg)
 
+    def test_gemini_3_8_sends_style_in_speech_metadata_not_text(self) -> None:
+        """Gemini 3.8 TTS reads text verbatim, so style must go in speechMetadata.style."""
+        from unittest.mock import patch
+
+        from google.genai import _api_client
+
+        from tts_playground.providers.base import ProviderError, SynthesisRequest
+        from tts_playground.providers.google_ai import _synthesize_google_sync
+
+        captured: dict[str, object] = {}
+
+        def fake_request(self, http_method, path, request_dict, http_options=None):
+            captured["body"] = request_dict
+            raise RuntimeError("STOP_AFTER_CAPTURE")
+
+        with patch.object(_api_client.BaseApiClient, "request", fake_request):
+            with self.assertRaises(ProviderError):
+                _synthesize_google_sync(
+                    SynthesisRequest(
+                        provider="google",
+                        model="gemini-3.8-flash-tts",
+                        text="Hello world.",
+                        voice="Kore",
+                        style_instructions="Unhurried, warm audiobook narrator.",
+                    ),
+                    api_key="TEST_KEY",
+                )
+
+        parts = captured["body"]["contents"][0]["parts"]  # type: ignore[index]
+        self.assertEqual(len(parts), 1)
+        self.assertEqual(parts[0]["text"], "Hello world.")
+        self.assertNotIn("DIRECTOR'S NOTES", parts[0]["text"])
+        self.assertEqual(
+            parts[0]["speechMetadata"]["style"],
+            "Unhurried, warm audiobook narrator.",
+        )
+
+    def test_gemini_3_8_multi_speaker_uses_speech_metadata_speaker(self) -> None:
+        from unittest.mock import patch
+
+        from google.genai import _api_client
+
+        from tts_playground.providers.base import ProviderError, SynthesisRequest
+        from tts_playground.providers.google_ai import _synthesize_google_sync
+
+        captured: dict[str, object] = {}
+
+        def fake_request(self, http_method, path, request_dict, http_options=None):
+            captured["body"] = request_dict
+            raise RuntimeError("STOP_AFTER_CAPTURE")
+
+        with patch.object(_api_client.BaseApiClient, "request", fake_request):
+            with self.assertRaises(ProviderError):
+                _synthesize_google_sync(
+                    SynthesisRequest(
+                        provider="google",
+                        model="gemini-3.8-flash-tts",
+                        text="Maya: Welcome back.\nAlex: Great to be here.",
+                        voice="Zephyr",
+                        multi_speaker=True,
+                        speaker1_name="Maya",
+                        speaker1_voice="Zephyr",
+                        speaker2_name="Alex",
+                        speaker2_voice="Charon",
+                        style_instructions="Lively podcast banter.",
+                    ),
+                    api_key="TEST_KEY",
+                )
+
+        parts = captured["body"]["contents"][0]["parts"]  # type: ignore[index]
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(parts[0]["text"], "Welcome back.")
+        self.assertEqual(parts[0]["speechMetadata"]["speaker"], "Maya")
+        self.assertEqual(parts[0]["speechMetadata"]["style"], "Lively podcast banter.")
+        self.assertEqual(parts[1]["text"], "Great to be here.")
+        self.assertEqual(parts[1]["speechMetadata"]["speaker"], "Alex")
+
 
 if __name__ == "__main__":
     unittest.main()

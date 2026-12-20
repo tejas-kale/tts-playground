@@ -8,9 +8,12 @@ import wave
 
 from tts_playground.chunking import (
     CHAR_LIMIT,
+    GEMINI_CHAR_LIMIT,
+    GEMINI_WORD_LIMIT,
     WORD_LIMIT,
     chunk_cache_key,
     chunk_script,
+    chunk_script_for_provider,
     stitch_mp3,
     stitch_wav,
 )
@@ -79,6 +82,19 @@ class TestChunkScript(unittest.TestCase):
         for chunk in chunks:
             self.assertLessEqual(len(chunk.split()), WORD_LIMIT)
             self.assertLessEqual(len(chunk), CHAR_LIMIT)
+
+    def test_google_provider_uses_larger_chunks_than_openrouter(self) -> None:
+        paras = [
+            f"Paragraph {i}. " + " ".join([f"word{j}" for j in range(118)]) + "."
+            for i in range(6)
+        ]
+        doc = "\n\n".join(paras)
+        google_chunks = chunk_script_for_provider(doc, "google")
+        openrouter_chunks = chunk_script_for_provider(doc, "openrouter")
+        self.assertLess(len(google_chunks), len(openrouter_chunks))
+        for chunk in google_chunks:
+            self.assertLessEqual(len(chunk.split()), GEMINI_WORD_LIMIT)
+            self.assertLessEqual(len(chunk), GEMINI_CHAR_LIMIT)
 
 
 class TestChunkCacheKey(unittest.TestCase):

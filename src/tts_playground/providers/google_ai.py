@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import re
 import time
 
 from tts_playground.providers.base import ProviderError, SynthesisRequest, SynthesisResult
@@ -14,6 +15,76 @@ from tts_playground.text_processing import (
     parse_pronunciation_rules,
     pcm_to_wav,
 )
+
+
+def _uses_speech_metadata(model: str) -> bool:
+    """Gemini 3.8+ TTS treats text verbatim and expects style/speaker in speech_metadata."""
+    return not (model or "").strip().lower().startswith("gemini-2.")
+
+
+def _parse_multi_speaker_turns(text: str, speaker1: str, speaker2: str) -> list[tuple[str, str]]:
+    """Split 'Speaker: text' dialogue into (speaker, utterance) pairs."""
+    pattern = re.compile(
+        rf"^\s*({re.escape(speaker1)}|{re.escape(speaker2)})\s*:\s*(.*)$",
+        re.IGNORECASE,
+    )
+    turns: list[tuple[str, str]] = []
+    current_speaker = speaker1
+    current_lines: list[str] = []
+
+    def _flush() -> None:
+        utterance = "\n".join(current_lines).strip()
+        if utterance:
+            turns.append((current_speaker, utterance))
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = pattern.match(line)
+        if match:
+            _flush()
+            matched_name = match.group(1)
+            current_speaker = speaker1 if matched_name.lower() == speaker1.lower() else speaker2
+            rest = match.group(2).strip()
+            current_lines = [rest] if rest else []
+        else:
+            current_lines.append(line)
+
+    _flush()
+    if not turns and text.strip():
+        turns.append((speaker1, text.strip()))
+    return turns
+
+
+def _build_google_contents(req: SynthesisRequest, effective_text: str, types: object) -> object:
+    if not _uses_speech_metadata(req.model):
+        return build_gemini_prompt(effective_text, req.style_instructions)
+
+    clean_style = (req.style_instructions or "").strip() or None
+    if req.multi_speaker:
+        s1 = req.speaker1_name.strip() or "Speaker 1"
+        s2 = req.speaker2_name.strip() or "Speaker 2"
+        turns = _parse_multi_speaker_turns(effective_text, s1, s2)
+        parts = [
+            types.Part(
+                text=turn_text,
+                speech_metadata=types.SpeechMetadata(speaker=speaker, style=clean_style),
+            )
+            for speaker, turn_text in turns
+        ]
+    else:
+        clean_text = effective_text.strip()
+        if clean_style:
+            parts = [
+                types.Part(
+                    text=clean_text,
+                    speech_metadata=types.SpeechMetadata(style=clean_style),
+                )
+            ]
+        else:
+            parts = [types.Part(text=clean_text)]
+    return [types.Content(role="user", parts=parts)]
 
 
 def _extract_audio_bytes(response: object) -> tuple[bytes | None, str]:
@@ -51,7 +122,7 @@ def _synthesize_google_sync(req: SynthesisRequest, api_key: str) -> SynthesisRes
 
     rules = parse_pronunciation_rules(req.pronunciation_rules_raw)
     effective_text, applied = apply_pronunciation_lexicon(req.text, rules)
-    prompt = build_gemini_prompt(effective_text, req.style_instructions)
+    contents = _build_google_contents(req, effective_text, types)
 
     if req.multi_speaker:
         speech_config = types.SpeechConfig(
@@ -94,7 +165,7 @@ def _synthesize_google_sync(req: SynthesisRequest, api_key: str) -> SynthesisRes
     try:
         response = client.models.generate_content(
             model=req.model,
-            contents=prompt,
+            contents=contents,
             config=types.GenerateContentConfig(
                 response_modalities=["AUDIO"],
                 speech_config=speech_config,

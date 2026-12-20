@@ -71,6 +71,7 @@ def render_key_status_pills(st: AppState, oob: bool = False) -> Div:
     status = st.key_status()
     g_ok = bool(status["google_configured"])
     o_ok = bool(status["openrouter_configured"])
+    m_ok = bool(status.get("mlx_available"))
     attrs: dict[str, object] = {"id": "key-status-pills", "cls": "topbar-actions"}
     if oob:
         attrs["hx_swap_oob"] = "true"
@@ -90,6 +91,12 @@ def render_key_status_pills(st: AppState, oob: bool = False) -> Div:
             cls="status-pill",
             onclick="openKeysModal()",
             title="Configure OpenRouter API key",
+        ),
+        Span(
+            Span(cls=f"dot {'dot-ok' if m_ok else 'dot-warn'}"),
+            "Local MLX",
+            cls="status-pill",
+            title="mlx-audio installed locally" if m_ok else "Install mlx-audio>=0.6.2 to run local MLX models",
         ),
         A("API Docs", href="/api/docs", target="_blank", cls="icon-btn"),
         Button("◐", type="button", cls="icon-btn", onclick="toggleTheme()", title="Toggle Light / Dark appearance"),
@@ -117,8 +124,10 @@ def render_voice_section(
     speaker2_voice: str = "Charon",
 ) -> Div:
     is_google = model.provider == "google"
-    single_style = "display:none;" if (is_google and multi_speaker) else "display:block;"
-    multi_style = "display:block;" if (is_google and multi_speaker) else "display:none;"
+    is_mlx = model.provider == "mlx"
+    supports_multi = model.supports_multi_speaker and (is_google or is_mlx)
+    single_style = "display:none;" if (supports_multi and multi_speaker) else "display:block;"
+    multi_style = "display:block;" if (supports_multi and multi_speaker) else "display:none;"
 
     gemini_opts_1 = [
         Option(f"{v.name} — {v.trait} ({v.gender})", value=v.id, selected=(v.id == speaker1_voice))
@@ -129,32 +138,8 @@ def render_voice_section(
         for v in GEMINI_VOICES
     ]
 
-    return Div(
-        Div(
-            Label(
-                Input(
-                    type="checkbox",
-                    name="multi_speaker",
-                    value="true",
-                    checked=multi_speaker,
-                    onchange="toggleMultiSpeakerFields(this.checked)",
-                    style="width:auto;margin-right:8px;",
-                ),
-                "Multi-speaker dialogue (2 voices)",
-                style="display:flex;align-items:center;cursor:pointer;font-size:13.5px;font-weight:500;",
-            ),
-            cls="toggle-row",
-        )
-        if is_google
-        else "",
-        Div(
-            Label("Voice", cls="field-label", fr="voice-select"),
-            Select(*render_voice_options(model, selected_voice), name="voice", id="voice-select"),
-            id="single-voice-wrap",
-            cls="field-group",
-            style=f"margin-top:8px;{single_style}",
-        ),
-        Div(
+    multi_speaker_rows = (
+        [
             Div(
                 Div(
                     Label("Speaker 1 Name", cls="field-label"),
@@ -177,17 +162,62 @@ def render_voice_section(
                 ),
                 cls="field-row field-group",
             ),
+        ]
+        if is_google
+        else [
+            Div(
+                Div(
+                    Label("Speaker 1 Name (<|speaker:0|>)", cls="field-label"),
+                    Input(type="text", name="speaker1_name", value=speaker1_name, placeholder="Maya"),
+                ),
+                Div(
+                    Label("Speaker 2 Name (<|speaker:1|>)", cls="field-label"),
+                    Input(type="text", name="speaker2_name", value=speaker2_name, placeholder="Alex"),
+                ),
+                cls="field-row field-group",
+            ),
+        ]
+    )
+
+    return Div(
+        Div(
+            Label(
+                Input(
+                    type="checkbox",
+                    name="multi_speaker",
+                    value="true",
+                    checked=multi_speaker,
+                    onchange="toggleMultiSpeakerFields(this.checked)",
+                    style="width:auto;margin-right:8px;",
+                ),
+                "Multi-speaker dialogue (2 voices)",
+                style="display:flex;align-items:center;cursor:pointer;font-size:13.5px;font-weight:500;",
+            ),
+            cls="toggle-row",
+        )
+        if supports_multi
+        else "",
+        Div(
+            Label("Voice", cls="field-label", fr="voice-select"),
+            Select(*render_voice_options(model, selected_voice), name="voice", id="voice-select"),
+            id="single-voice-wrap",
+            cls="field-group",
+            style=f"margin-top:8px;{single_style}",
+        ),
+        Div(
+            *multi_speaker_rows,
             P(
                 "Format script lines as ",
                 Code(f"{speaker1_name}: ..."),
                 " and ",
                 Code(f"{speaker2_name}: ..."),
+                " (converted to <|speaker:0|> / <|speaker:1|> for MLX)" if is_mlx else "",
                 cls="card-subtitle",
             ),
             id="multi-speaker-wrap",
             style=f"margin-top:8px;{multi_style}",
         )
-        if is_google
+        if supports_multi
         else "",
         id="voice-section",
     )
@@ -195,6 +225,8 @@ def render_voice_section(
 
 def render_plan_form(st: AppState, provider: str = "google") -> Form:
     is_google = provider == "google"
+    is_openrouter = provider == "openrouter"
+    is_mlx = provider == "mlx"
     return Form(
         Input(type="hidden", name="provider", value=provider, id="provider-input"),
         Div(
@@ -215,9 +247,16 @@ def render_plan_form(st: AppState, provider: str = "google") -> Form:
                         Button(
                             "OpenRouter",
                             type="button",
-                            cls=f"seg-btn {'active' if not is_google else ''}",
+                            cls=f"seg-btn {'active' if is_openrouter else ''}",
                             data_provider_btn="openrouter",
                             onclick="selectProvider('openrouter')",
+                        ),
+                        Button(
+                            "Local MLX",
+                            type="button",
+                            cls=f"seg-btn {'active' if is_mlx else ''}",
+                            data_provider_btn="mlx",
+                            onclick="selectProvider('mlx')",
                         ),
                         cls="segmented",
                     ),
@@ -235,7 +274,7 @@ def render_plan_form(st: AppState, provider: str = "google") -> Form:
                             title="Refresh live OpenRouter TTS catalog",
                         ),
                         id="refresh-openrouter-wrap",
-                        style=f"display:{'none' if is_google else 'inline-flex'};align-items:center;gap:6px;",
+                        style=f"display:{'inline-flex' if is_openrouter else 'none'};align-items:center;gap:6px;",
                     ),
                     style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
                 ),
@@ -354,12 +393,18 @@ def render_plan_review_card(
     models = st.get_models(plan.provider)
     selected_model = next((m for m in models if m.id == plan.model), models[0])
     is_google = plan.provider == "google"
-    provider_label = "Google AI Studio" if is_google else "OpenRouter"
-    voice_label = (
-        f"{plan.speaker1_name} ({plan.speaker1_voice}) & {plan.speaker2_name} ({plan.speaker2_voice})"
-        if plan.multi_speaker
-        else plan.voice
+    is_openrouter = plan.provider == "openrouter"
+    provider_label = (
+        "Google AI Studio"
+        if is_google
+        else ("Local MLX" if plan.provider == "mlx" else "OpenRouter")
     )
+    if plan.multi_speaker and plan.provider == "mlx":
+        voice_label = f"{plan.speaker1_name} (<|speaker:0|>) & {plan.speaker2_name} (<|speaker:1|>)"
+    elif plan.multi_speaker:
+        voice_label = f"{plan.speaker1_name} ({plan.speaker1_voice}) & {plan.speaker2_name} ({plan.speaker2_voice})"
+    else:
+        voice_label = plan.voice
     chunk_label = "1 chunk" if plan.chunk_count == 1 else f"{plan.chunk_count} chunks · stitched"
 
     badges = [
@@ -369,7 +414,7 @@ def render_plan_review_card(
         Span(chunk_label, cls="badge badge-green" if plan.chunk_count == 1 else "badge badge-amber"),
         Span(plan.response_format.upper(), cls="badge"),
     ]
-    if not is_google and abs(plan.speed - 1.0) > 0.01:
+    if is_openrouter and abs(plan.speed - 1.0) > 0.01:
         badges.append(Span(f"{plan.speed:.2f}× speed", cls="badge"))
     if plan.planner_model and plan.planner_model != "manual":
         badges.append(Span(f"Planned by {plan.planner_model}", cls="badge"))
@@ -439,7 +484,7 @@ def render_plan_review_card(
         ),
     ]
 
-    if not is_google:
+    if is_openrouter:
         override_fields.extend(
             [
                 Div(
@@ -575,7 +620,11 @@ def render_plan_review_card(
 
 
 def render_take_card(take: Take, is_latest: bool = False) -> Div:
-    provider_label = "Google AI Studio" if take.provider == "google" else "OpenRouter"
+    provider_label = (
+        "Google AI Studio"
+        if take.provider == "google"
+        else ("Local MLX" if take.provider == "mlx" else "OpenRouter")
+    )
     ts = datetime.fromtimestamp(take.created_at).strftime("%H:%M:%S")
     meta_badges = [
         Span(provider_label, cls="badge badge-blue"),
@@ -719,7 +768,7 @@ def render_keys_modal(st: AppState, saved_message: str = "") -> Div:
             Div(
                 Div(
                     H2("API Keys", style="margin:0;font-size:20px;font-weight:600;"),
-                    P("Keys stay local on your machine. GEMINI_API_KEY powers both Gemini TTS and the Lite planner.", cls="card-subtitle"),
+                    P("Keys stay local on your machine. Each provider uses its own key for both planning and speech generation.", cls="card-subtitle"),
                 ),
                 Button("Done", type="button", cls="btn-secondary", onclick="closeKeysModal()"),
                 cls="card-header",

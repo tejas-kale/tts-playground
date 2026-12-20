@@ -12,10 +12,12 @@ from dotenv import load_dotenv
 
 from tts_playground.catalog import (
     GOOGLE_MODELS,
+    MLX_MODELS,
     ModelInfo,
     OPENROUTER_FALLBACK_MODELS,
 )
 from tts_playground.providers.base import SynthesisResult
+from tts_playground.providers.mlx_local import is_mlx_available
 from tts_playground.providers.openrouter import fetch_openrouter_tts_models
 
 
@@ -113,6 +115,7 @@ class AppState:
             "google_hint": mask_key(self.gemini_api_key),
             "openrouter_configured": bool(self.openrouter_api_key),
             "openrouter_hint": mask_key(self.openrouter_api_key),
+            "mlx_available": is_mlx_available(),
         }
 
     def update_keys(
@@ -171,6 +174,8 @@ class AppState:
     def get_models(self, provider: str) -> list[ModelInfo]:
         if provider == "google":
             return list(GOOGLE_MODELS)
+        if provider == "mlx":
+            return list(MLX_MODELS)
         return list(self.openrouter_models)
 
     def get_model(self, provider: str, model_id: str) -> ModelInfo | None:
