@@ -932,17 +932,32 @@ class TestFishDramaSynthesizerMemorySafeguards(_WorkerTestBase):
         self.assertEqual(events, ["clear_cache", "gc_collect"])
 
 
+class _ControllableTimer:
+    """Deterministic replacement for threading.Timer in idle-unload tests."""
+
+    def __init__(self, interval: float, function, args=(), kwargs=None) -> None:
+        self.interval = interval
+        self.function = function
+        self.args = args
+        self.kwargs = kwargs or {}
+        self.daemon = False
+        self.started = False
+        self.cancelled = False
+
+    def start(self) -> None:
+        self.started = True
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+    def fire(self) -> None:
+        self.function(*self.args, **self.kwargs)
+
+
 class TestDeepwellWorkerIdleUnload(_WorkerTestBase):
-    def test_idle_model_unload_fires_after_inactivity_and_reloads_on_next_job(self) -> None:
+    def _make_trackable_loader(self) -> tuple[list[str], list[weakref.ref[object]], object]:
         load_calls: list[str] = []
         model_refs: list[weakref.ref[object]] = []
-        cache_clears = 0
-        clear_lock = threading.Lock()
-
-        def count_clear() -> None:
-            nonlocal cache_clears
-            with clear_lock:
-                cache_clears += 1
 
         class _TrackableModel:
             sample_rate = 44100
@@ -955,6 +970,18 @@ class TestDeepwellWorkerIdleUnload(_WorkerTestBase):
             m = _TrackableModel()
             model_refs.append(weakref.ref(m))
             return m
+
+        return load_calls, model_refs, loader
+
+    def test_idle_model_unload_fires_after_inactivity_and_reloads_on_next_job(self) -> None:
+        load_calls, model_refs, loader = self._make_trackable_loader()
+        cache_clears = 0
+        clear_lock = threading.Lock()
+
+        def count_clear() -> None:
+            nonlocal cache_clears
+            with clear_lock:
+                cache_clears += 1
 
         cfg = self._config(sentence_cue_enabled=False, model_idle_unload_seconds=0.08)
         app = create_worker_app(
@@ -988,60 +1015,70 @@ class TestDeepwellWorkerIdleUnload(_WorkerTestBase):
             self.assertEqual(len(load_calls), 2)
 
     def test_new_job_before_idle_timeout_cancels_unload_and_reuses_model(self) -> None:
-        load_calls: list[str] = []
-        model_refs: list[weakref.ref[object]] = []
+        load_calls, model_refs, loader = self._make_trackable_loader()
+        timers: list[_ControllableTimer] = []
+        timer_lock = threading.Lock()
 
-        class _TrackableModel:
-            sample_rate = 44100
+        def fake_timer(interval: float, fn, args=(), kwargs=None) -> _ControllableTimer:
+            t = _ControllableTimer(interval, fn, args=args, kwargs=kwargs)
+            with timer_lock:
+                timers.append(t)
+            return t
 
-            def generate(self, text: str, **kwargs):
-                yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.1)), sample_rate=44100)
+        cfg = self._config(sentence_cue_enabled=False, model_idle_unload_seconds=180.0)
+        with mock.patch("tts_playground.deepwell_worker.jobs.threading.Timer", side_effect=fake_timer):
+            app = create_worker_app(
+                cfg,
+                model_loader=loader,
+                mlx_available_fn=lambda: True,
+                ffmpeg_available_fn=lambda: True,
+            )
+            with TestClient(app) as client:
+                r1 = client.post("/jobs", json={"item_id": "cancel-idle-1", "paragraphs": ["First."]})
+                self.assertEqual(_wait_for_job(client, r1.json()["job_id"])["state"], "completed")
+                self.assertEqual(len(load_calls), 1)
 
-        def loader(model_id: str) -> _TrackableModel:
-            load_calls.append(model_id)
-            m = _TrackableModel()
-            model_refs.append(weakref.ref(m))
-            return m
+                # Wait for job 1's idle timer to be scheduled
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    with timer_lock:
+                        if len(timers) >= 1:
+                            break
+                    time.sleep(0.01)
+                with timer_lock:
+                    self.assertEqual(len(timers), 1)
+                    first_timer = timers[0]
+                self.assertTrue(first_timer.started)
+                self.assertFalse(first_timer.cancelled)
 
-        cfg = self._config(sentence_cue_enabled=False, model_idle_unload_seconds=0.25)
-        app = create_worker_app(
-            cfg,
-            model_loader=loader,
-            mlx_available_fn=lambda: True,
-            ffmpeg_available_fn=lambda: True,
-        )
-        with TestClient(app) as client:
-            r1 = client.post("/jobs", json={"item_id": "cancel-idle-1", "paragraphs": ["First."]})
-            self.assertEqual(_wait_for_job(client, r1.json()["job_id"])["state"], "completed")
-            self.assertEqual(len(load_calls), 1)
+                # Submitting job 2 cancels job 1's idle timer and reuses the loaded model
+                r2 = client.post("/jobs", json={"item_id": "cancel-idle-2", "paragraphs": ["Second."]})
+                self.assertEqual(_wait_for_job(client, r2.json()["job_id"])["state"], "completed")
+                self.assertEqual(len(load_calls), 1)
+                self.assertTrue(first_timer.cancelled)
+                self.assertIsNotNone(model_refs[0]())
 
-            time.sleep(0.08)
-            r2 = client.post("/jobs", json={"item_id": "cancel-idle-2", "paragraphs": ["Second."]})
-            self.assertEqual(_wait_for_job(client, r2.json()["job_id"])["state"], "completed")
-            self.assertEqual(len(load_calls), 1)
-            self.assertIsNotNone(model_refs[0]())
+                # Wait for job 2's idle timer to be scheduled
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    with timer_lock:
+                        if len(timers) >= 2:
+                            break
+                    time.sleep(0.01)
+                with timer_lock:
+                    self.assertEqual(len(timers), 2)
+                    second_timer = timers[1]
 
-            # After the second job finishes, inactivity should unload the model
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and model_refs[0]() is not None:
-                time.sleep(0.02)
-            self.assertIsNone(model_refs[0]())
+                # Firing the stale callback from job 1 must NOT unload the model
+                first_timer.fire()
+                self.assertIsNotNone(model_refs[0]())
+
+                # Firing the current callback from job 2 unloads the model
+                second_timer.fire()
+                self.assertIsNone(model_refs[0]())
 
     def test_idle_model_unload_disabled_when_timeout_is_zero(self) -> None:
-        load_calls: list[str] = []
-        model_refs: list[weakref.ref[object]] = []
-
-        class _TrackableModel:
-            sample_rate = 44100
-
-            def generate(self, text: str, **kwargs):
-                yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.1)), sample_rate=44100)
-
-        def loader(model_id: str) -> _TrackableModel:
-            load_calls.append(model_id)
-            m = _TrackableModel()
-            model_refs.append(weakref.ref(m))
-            return m
+        load_calls, model_refs, loader = self._make_trackable_loader()
 
         cfg = self._config(sentence_cue_enabled=False, model_idle_unload_seconds=0)
         app = create_worker_app(
@@ -1233,13 +1270,78 @@ class TestDeepwellWorkerSleepPrevention(_WorkerTestBase):
                 client.post("/jobs", json={"item_id": "shutdown-sleep", "paragraphs": ["Hold."]})
                 self.assertTrue(in_job.wait(timeout=5.0))
                 self.assertTrue(inhibitor.is_active)
-                # Shut down while the job is still running and verify shutdown itself releases the assertion
-                app.state.job_manager.shutdown(timeout=0.05)
+                # Shut down with a long join timeout while the job is still blocked;
+                # sleep assertion must be released immediately before join() finishes.
+                shutdown_thread = threading.Thread(
+                    target=app.state.job_manager.shutdown,
+                    kwargs={"timeout": 5.0},
+                )
+                shutdown_thread.start()
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline and inhibitor.is_active:
+                    time.sleep(0.01)
                 self.assertFalse(inhibitor.is_active)
+                self.assertTrue(shutdown_thread.is_alive())
                 self.assertEqual(inhibitor.events, ["acquire", "release"])
                 release_job.set()
+                shutdown_thread.join(timeout=5.0)
         finally:
             release_job.set()
+
+    def test_cache_clear_failure_still_clears_active_job_unloads_idle_model_and_releases_sleep(
+        self,
+    ) -> None:
+        model_refs: list[weakref.ref[object]] = []
+        clear_attempts = 0
+
+        class _FastModel:
+            sample_rate = 44100
+
+            def generate(self, text: str, **kwargs):
+                yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.1)), sample_rate=44100)
+
+        def loader(_model_id: str) -> _FastModel:
+            m = _FastModel()
+            model_refs.append(weakref.ref(m))
+            return m
+
+        def flaky_cache_clear() -> None:
+            nonlocal clear_attempts
+            clear_attempts += 1
+            if clear_attempts <= 2:
+                raise RuntimeError("simulated cache clear error")
+
+        inhibitor = _RecordingSleepInhibitor()
+        cfg = self._config(sentence_cue_enabled=False, model_idle_unload_seconds=0.05)
+        app = create_worker_app(
+            cfg,
+            model_loader=loader,
+            cache_clear_fn=flaky_cache_clear,
+            sleep_inhibitor=inhibitor,
+            mlx_available_fn=lambda: True,
+            ffmpeg_available_fn=lambda: True,
+        )
+        with TestClient(app) as client:
+            r1 = client.post("/jobs", json={"item_id": "clear-fail", "paragraphs": ["Trigger."]})
+            j1 = _wait_for_job(client, r1.json()["job_id"])
+            self.assertEqual(j1["state"], "failed")
+
+            # Active job cleared, sleep assertion released, and idle unload still fires
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and (
+                inhibitor.is_active or model_refs[0]() is not None
+            ):
+                time.sleep(0.02)
+            health = client.get("/health").json()
+            self.assertFalse(health["busy"])
+            self.assertIsNone(health["active_job_id"])
+            self.assertFalse(inhibitor.is_active)
+            self.assertIsNone(model_refs[0]())
+
+            # Worker thread is still alive and can process subsequent jobs
+            r2 = client.post("/jobs", json={"item_id": "after-clear-fail", "paragraphs": ["Recover."]})
+            j2 = _wait_for_job(client, r2.json()["job_id"])
+            self.assertEqual(j2["state"], "completed")
 
 
 if __name__ == "__main__":

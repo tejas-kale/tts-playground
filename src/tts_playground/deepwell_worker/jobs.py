@@ -252,10 +252,10 @@ class JobManager:
             self._stop_event.set()
             self._idle_generation += 1
             self._cancel_idle_timer_locked()
+        self._sleep_inhibitor.release()
         self._queue.put(None)
         if self._worker_thread.is_alive():
             self._worker_thread.join(timeout=timeout)
-        self._sleep_inhibitor.release()
 
     def _cancel_idle_timer_locked(self) -> None:
         if self._idle_timer is not None:
@@ -430,15 +430,19 @@ class JobManager:
                 job.completed_at = _utc_now_iso()
             _log_progress(f"Job {job.job_id} failed: {exc}")
         finally:
-            self._synthesizer.clear_cache()
-            with self._lock:
-                self._active_job_id = None
-                self._finished_order.append(job_id)
-                self._prune_finished_jobs_locked()
-                is_idle = self._finish_idle_check_locked()
-                should_release_sleep = is_idle or self._stop_event.is_set()
-            if should_release_sleep:
-                self._sleep_inhibitor.release()
+            try:
+                self._synthesizer.clear_cache()
+            except Exception as exc:
+                _log_progress(f"Job {job_id} cache clear failed: {exc}")
+            finally:
+                with self._lock:
+                    self._active_job_id = None
+                    self._finished_order.append(job_id)
+                    self._prune_finished_jobs_locked()
+                    is_idle = self._finish_idle_check_locked()
+                    should_release_sleep = is_idle or self._stop_event.is_set()
+                if should_release_sleep:
+                    self._sleep_inhibitor.release()
 
     def _prune_finished_jobs_locked(self) -> None:
         max_keep = self._config.max_retained_jobs
