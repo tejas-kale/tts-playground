@@ -79,8 +79,9 @@ launchctl bootout gui/$(id -u)/com.tejaskale.deepwell-tts-worker
 
 ## HTTP endpoints
 
-- `GET /health`: readiness, active Fish model ID, `mlx-audio` and `ffmpeg` availability, reference clip status, and active job state.
-- `POST /jobs`: submit `{"item_id": "...", "text": "..."}` or `{"item_id": "...", "paragraphs": [...]}` (optional `"output_codec": "mp3" | "m4a"`). Returns `202` with `job_id`.
-- `GET /jobs/{job_id}`: job state (`queued`, `rendering`, `encoding`, `completed`, `failed`), paragraph progress, and when completed, audio URLs and the `fish_settings` snapshot.
+- `GET /health`: readiness, `model_id` (and `fish_model_id`), `mlx_audio_available`, `ffmpeg_available`, `reference_clip_ready` (and nested `reference_clip`), `busy` (and `job_running`), `active_job_id`, `queued_jobs`, and `max_retained_jobs`.
+- `POST /jobs`: submit `{"item_id": "...", "text": "..."}` or `{"item_id": "...", "paragraphs": [...]}` (optional `"title": "..."` for progress logging and `"output_codec": "mp3" | "m4a"`). Returns `202` with `job_id`, `status`, and `state`.
+- `GET /jobs/{job_id}`: top-level `status` (and `state`: `queued`, `rendering`, `encoding`, `completed`, `failed`, `cancelled`), `completed_paragraphs`, `total_paragraphs`, `error`, and when completed, top-level `audio_url`, `audio_format`, `fish_settings`, and the nested `audio` object.
+- `DELETE /jobs/{job_id}`: cancel a `queued` job immediately or signal an active job to stop cleanly between paragraphs and clear the MLX GPU cache. Returns `200` (or `404` if unknown).
 - `GET /jobs/{job_id}/audio`: download the stitched compressed MP3 or M4A file.
 - `GET /jobs/{job_id}/audio/{paragraph_index}`: download one paragraph's compressed audio file.

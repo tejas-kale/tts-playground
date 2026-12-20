@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import sys
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -128,7 +129,11 @@ class FishDramaSynthesizer:
         cached = self._model_cache.get(model_id)
         if cached is not None:
             return cached
+        print(f"[deepwell-worker] Loading model {model_id}...", flush=True)
+        started = time.monotonic()
         model = self._model_loader(model_id)
+        elapsed = time.monotonic() - started
+        print(f"[deepwell-worker] Loaded model {model_id} in {elapsed:.2f}s", flush=True)
         self._model_cache[model_id] = model
         return model
 

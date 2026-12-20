@@ -28,6 +28,10 @@ def _content_disposition(stem: str, ext: str) -> str:
 
 class SubmitJobRequest(BaseModel):
     item_id: str = Field(min_length=1, description="Stable Deepwell item identifier.")
+    title: str | None = Field(
+        default=None,
+        description="Optional human-readable title for progress logging.",
+    )
     paragraphs: list[str] | None = Field(
         default=None,
         description="Ordered paragraphs (plain or pre-annotated with Fish Drama 3 cues) to narrate.",
@@ -97,10 +101,13 @@ def create_worker_app(
         return {
             "status": "ok" if ready else "degraded",
             "ready": ready,
+            "model_id": cfg.fish_model_id,
             "fish_model_id": cfg.fish_model_id,
             "mlx_audio_available": mlx_ok,
             "ffmpeg_available": ffmpeg_ok,
+            "reference_clip_ready": bool(ref_status["ready"]),
             "reference_clip": ref_status,
+            "busy": job_running,
             "job_running": job_running,
             "active_job_id": active_job_id,
             "queued_jobs": queued_jobs,
@@ -143,12 +150,14 @@ def create_worker_app(
 
         record = manager.submit(
             item_id=item_id,
+            title=req.title,
             paragraphs=paragraphs,
             output_codec=req.output_codec,
         )
         return {
             "job_id": record.job_id,
             "item_id": record.item_id,
+            "status": record.state,
             "state": record.state,
             "total_paragraphs": record.total_paragraphs,
             "status_url": f"/jobs/{record.job_id}",
@@ -156,7 +165,17 @@ def create_worker_app(
 
     @app.get("/jobs/{job_id}")
     def get_job(job_id: str) -> dict[str, Any]:
-        return _require_job(job_id).to_status_dict()
+        status = manager.get_status(job_id)
+        if status is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return status
+
+    @app.delete("/jobs/{job_id}")
+    def cancel_job(job_id: str) -> dict[str, Any]:
+        status = manager.cancel(job_id)
+        if status is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return status
 
     @app.get("/jobs/{job_id}/audio")
     def download_stitched_audio(job_id: str) -> Response:

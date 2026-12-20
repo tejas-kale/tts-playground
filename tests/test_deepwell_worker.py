@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import math
+import re
 import subprocess
 import tempfile
 import threading
@@ -11,6 +14,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from starlette.testclient import TestClient
 
@@ -59,7 +63,7 @@ def _wait_for_job(client: TestClient, job_id: str, timeout: float = 10.0) -> dic
         resp = client.get(f"/jobs/{job_id}")
         assert resp.status_code == 200
         payload = resp.json()
-        if payload["state"] in ("completed", "failed"):
+        if payload["state"] in ("completed", "failed", "cancelled"):
             return payload
         time.sleep(0.02)
     raise AssertionError(f"Job {job_id} did not finish within {timeout}s")
@@ -100,6 +104,7 @@ class TestDeepwellWorkerHealth(_WorkerTestBase):
         self.assertTrue(body["ready"])
         self.assertEqual(body["status"], "ok")
         self.assertEqual(body["fish_model_id"], "mlx-community/fish-audio-drama-3-4bit")
+        self.assertEqual(body["model_id"], "mlx-community/fish-audio-drama-3-4bit")
         self.assertNotIn("annotator_model_id", body)
         self.assertTrue(body["mlx_audio_available"])
         self.assertTrue(body["ffmpeg_available"])
@@ -107,7 +112,9 @@ class TestDeepwellWorkerHealth(_WorkerTestBase):
         self.assertTrue(body["reference_clip"]["available"])
         self.assertTrue(body["reference_clip"]["transcript_configured"])
         self.assertTrue(body["reference_clip"]["ready"])
+        self.assertTrue(body["reference_clip_ready"])
         self.assertFalse(body["job_running"])
+        self.assertFalse(body["busy"])
 
     def test_health_and_job_submission_require_both_reference_clip_and_transcript(self) -> None:
         cases = [
@@ -127,6 +134,8 @@ class TestDeepwellWorkerHealth(_WorkerTestBase):
                     self.assertFalse(health["ready"])
                     self.assertEqual(health["status"], "degraded")
                     self.assertFalse(health["reference_clip"]["ready"])
+                    self.assertFalse(health["reference_clip_ready"])
+                    self.assertFalse(health["busy"])
 
                     submit = client.post(
                         "/jobs",
@@ -193,18 +202,24 @@ class TestDeepwellWorkerJobLifecycle(_WorkerTestBase):
                     "/jobs",
                     json={
                         "item_id": item_id,
+                        "title": f"Article {item_id}",
                         "text": pre_annotated_text,
                     },
                 )
                 self.assertEqual(submit.status_code, 202)
                 submitted = submit.json()
                 self.assertEqual(submitted["item_id"], item_id)
+                self.assertEqual(submitted["status"], submitted["state"])
                 self.assertEqual(submitted["total_paragraphs"], 2)
 
                 job = _wait_for_job(client, submitted["job_id"])
                 self.assertEqual(job["state"], "completed", msg=str(job))
+                self.assertEqual(job["status"], "completed", msg=str(job))
                 self.assertEqual(job["completed_paragraphs"], 2)
                 self.assertEqual(job["total_paragraphs"], 2)
+                self.assertIsNone(job["error"])
+                self.assertEqual(job["audio_url"], f"/jobs/{submitted['job_id']}/audio")
+                self.assertEqual(job["audio_format"], codec)
                 self.assertEqual(job["fish_settings"]["tempo"], 1.25)
                 self.assertEqual(job["fish_settings"]["temperature"], 0.7)
                 self.assertEqual(job["fish_settings"]["top_p"], 0.7)
@@ -371,9 +386,12 @@ class TestDeepwellWorkerJobLifecycle(_WorkerTestBase):
 
             health = client.get("/health").json()
             self.assertTrue(health["job_running"])
+            self.assertTrue(health["busy"])
             self.assertEqual(health["active_job_id"], r1.json()["job_id"])
             self.assertEqual(health["queued_jobs"], 1)
-            self.assertEqual(client.get(f"/jobs/{r2.json()['job_id']}").json()["state"], "queued")
+            queued_job = client.get(f"/jobs/{r2.json()['job_id']}").json()
+            self.assertEqual(queued_job["state"], "queued")
+            self.assertEqual(queued_job["status"], "queued")
 
             release_first.set()
             j1 = _wait_for_job(client, r1.json()["job_id"])
@@ -442,12 +460,313 @@ class TestDeepwellWorkerJobLifecycle(_WorkerTestBase):
             r1 = client.post("/jobs", json={"item_id": "fail-1", "paragraphs": ["trigger boom"]})
             j1 = _wait_for_job(client, r1.json()["job_id"])
             self.assertEqual(j1["state"], "failed")
+            self.assertEqual(j1["status"], "failed")
             self.assertIn("simulated MLX failure", j1["error"])
             self.assertEqual(client.get(f"/jobs/{j1['job_id']}/audio").status_code, 409)
 
             r2 = client.post("/jobs", json={"item_id": "ok-2", "paragraphs": ["Clean recovery."]})
             j2 = _wait_for_job(client, r2.json()["job_id"])
             self.assertEqual(j2["state"], "completed")
+
+    def test_delete_cancels_queued_job_before_it_starts_and_returns_404_for_unknown(self) -> None:
+        in_first = threading.Event()
+        release_first = threading.Event()
+        rendered_texts: list[str] = []
+
+        class BlockingModel:
+            sample_rate = 44100
+
+            def generate(self, text: str, **kwargs):
+                rendered_texts.append(text)
+                if "First job" in text:
+                    in_first.set()
+                    release_first.wait(timeout=5.0)
+                yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.15)), sample_rate=44100)
+
+        cfg = self._config(sentence_cue_enabled=False)
+        app = create_worker_app(
+            cfg,
+            model_loader=lambda model_id: BlockingModel(),
+            mlx_available_fn=lambda: True,
+            ffmpeg_available_fn=lambda: True,
+        )
+        with TestClient(app) as client:
+            self.assertEqual(client.delete("/jobs/does-not-exist").status_code, 404)
+
+            r1 = client.post("/jobs", json={"item_id": "first", "paragraphs": ["First job text."]})
+            self.assertEqual(r1.status_code, 202)
+            self.assertTrue(in_first.wait(timeout=5.0))
+
+            r2 = client.post("/jobs", json={"item_id": "queued-cancel", "paragraphs": ["Should never render."]})
+            self.assertEqual(r2.status_code, 202)
+            j2_id = r2.json()["job_id"]
+
+            r3 = client.post("/jobs", json={"item_id": "third", "paragraphs": ["Third job text."]})
+            self.assertEqual(r3.status_code, 202)
+
+            cancel_resp = client.delete(f"/jobs/{j2_id}")
+            self.assertEqual(cancel_resp.status_code, 200)
+            self.assertEqual(cancel_resp.json()["status"], "cancelled")
+            self.assertEqual(cancel_resp.json()["state"], "cancelled")
+
+            j2_immediate = client.get(f"/jobs/{j2_id}").json()
+            self.assertEqual(j2_immediate["status"], "cancelled")
+            self.assertEqual(j2_immediate["state"], "cancelled")
+
+            release_first.set()
+            j1 = _wait_for_job(client, r1.json()["job_id"])
+            j3 = _wait_for_job(client, r3.json()["job_id"])
+
+        self.assertEqual(j1["status"], "completed")
+        self.assertEqual(j3["status"], "completed")
+        self.assertEqual(rendered_texts, ["First job text.", "Third job text."])
+
+    def test_delete_cancels_active_multi_paragraph_job_between_paragraphs_and_clears_cache(self) -> None:
+        in_first_para = threading.Event()
+        release_first_para = threading.Event()
+        rendered_texts: list[str] = []
+        cache_clears = 0
+
+        def count_cache_clear() -> None:
+            nonlocal cache_clears
+            cache_clears += 1
+
+        class MultiParaBlockingModel:
+            sample_rate = 44100
+
+            def generate(self, text: str, **kwargs):
+                rendered_texts.append(text)
+                if "Paragraph one" in text:
+                    in_first_para.set()
+                    release_first_para.wait(timeout=5.0)
+                yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.15)), sample_rate=44100)
+
+        cfg = self._config(sentence_cue_enabled=False)
+        app = create_worker_app(
+            cfg,
+            model_loader=lambda model_id: MultiParaBlockingModel(),
+            cache_clear_fn=count_cache_clear,
+            mlx_available_fn=lambda: True,
+            ffmpeg_available_fn=lambda: True,
+        )
+        with TestClient(app) as client:
+            r1 = client.post(
+                "/jobs",
+                json={
+                    "item_id": "cancel-mid-run",
+                    "paragraphs": ["Paragraph one.", "Paragraph two.", "Paragraph three."],
+                },
+            )
+            self.assertEqual(r1.status_code, 202)
+            j1_id = r1.json()["job_id"]
+            self.assertTrue(in_first_para.wait(timeout=5.0))
+
+            cancel_resp = client.delete(f"/jobs/{j1_id}")
+            self.assertEqual(cancel_resp.status_code, 200)
+
+            release_first_para.set()
+            j1 = _wait_for_job(client, j1_id)
+            self.assertEqual(j1["status"], "cancelled")
+            self.assertEqual(j1["state"], "cancelled")
+            self.assertEqual(j1["completed_paragraphs"], 1)
+            self.assertEqual(client.get(f"/jobs/{j1_id}/audio").status_code, 409)
+
+            # Worker should still process subsequent jobs cleanly
+            r2 = client.post("/jobs", json={"item_id": "after-cancel", "paragraphs": ["After cancel."]})
+            j2 = _wait_for_job(client, r2.json()["job_id"])
+            self.assertEqual(j2["status"], "completed")
+
+        self.assertEqual(rendered_texts, ["Paragraph one.", "After cancel."])
+        # At least 2 cache clears for cancelled job (paragraph + job finally) plus 2 for next job
+        self.assertGreaterEqual(cache_clears, 4)
+
+    def test_stdout_progress_logging_covers_lifecycle_cancellation_and_failure(self) -> None:
+        class MixedModel:
+            sample_rate = 44100
+
+            def generate(self, text: str, **kwargs):
+                if "boom" in text:
+                    raise RuntimeError("synthesis exploded")
+                yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.2)), sample_rate=44100)
+
+        in_cancel_para = threading.Event()
+        release_cancel_para = threading.Event()
+
+        class BlockingCancelModel:
+            sample_rate = 44100
+
+            def generate(self, text: str, **kwargs):
+                if "Hold para 1" in text:
+                    in_cancel_para.set()
+                    release_cancel_para.wait(timeout=5.0)
+                yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.15)), sample_rate=44100)
+
+        buf = io.StringIO()
+        cfg = self._config(sentence_cue_enabled=False, output_codec="mp3")
+        app = create_worker_app(
+            cfg,
+            model_loader=lambda model_id: MixedModel(),
+            mlx_available_fn=lambda: True,
+            ffmpeg_available_fn=lambda: True,
+        )
+        with contextlib.redirect_stdout(buf):
+            with TestClient(app) as client:
+                r_ok = client.post(
+                    "/jobs",
+                    json={
+                        "item_id": "log-item-1",
+                        "title": "My Essay",
+                        "paragraphs": ["First paragraph.", "Second paragraph."],
+                    },
+                )
+                ok_id = r_ok.json()["job_id"]
+                self.assertEqual(_wait_for_job(client, ok_id)["status"], "completed")
+
+                r_fail = client.post(
+                    "/jobs",
+                    json={
+                        "item_id": "log-fail-1",
+                        "title": "Broken Essay",
+                        "paragraphs": ["trigger boom"],
+                    },
+                )
+                fail_id = r_fail.json()["job_id"]
+                self.assertEqual(_wait_for_job(client, fail_id)["status"], "failed")
+
+        cancel_buf = io.StringIO()
+        cancel_app = create_worker_app(
+            cfg,
+            model_loader=lambda model_id: BlockingCancelModel(),
+            mlx_available_fn=lambda: True,
+            ffmpeg_available_fn=lambda: True,
+        )
+        with contextlib.redirect_stdout(cancel_buf):
+            with TestClient(cancel_app) as client:
+                r_cancel = client.post(
+                    "/jobs",
+                    json={
+                        "item_id": "log-cancel-1",
+                        "title": "Cancelled Essay",
+                        "paragraphs": ["Hold para 1.", "Skipped para 2."],
+                    },
+                )
+                cancel_id = r_cancel.json()["job_id"]
+                self.assertTrue(in_cancel_para.wait(timeout=5.0))
+                self.assertEqual(client.delete(f"/jobs/{cancel_id}").status_code, 200)
+                release_cancel_para.set()
+                self.assertEqual(_wait_for_job(client, cancel_id)["status"], "cancelled")
+
+        lines = buf.getvalue().splitlines()
+        self.assertTrue(
+            any(f"Loading model {cfg.fish_model_id}" in line for line in lines),
+            msg=lines,
+        )
+        self.assertTrue(
+            any(
+                f"Loaded model {cfg.fish_model_id}" in line and re.search(r"in \d+\.\d+s", line)
+                for line in lines
+            ),
+            msg=lines,
+        )
+
+        ok_lines = [line for line in lines if ok_id in line]
+        self.assertTrue(
+            any(
+                "queued" in line
+                and "item_id=log-item-1" in line
+                and "My Essay" in line
+                and "paragraphs=2" in line
+                for line in ok_lines
+            ),
+            msg=ok_lines,
+        )
+        self.assertTrue(
+            any(
+                "started" in line
+                and "item_id=log-item-1" in line
+                and "My Essay" in line
+                and "paragraphs=2" in line
+                for line in ok_lines
+            ),
+            msg=ok_lines,
+        )
+        self.assertTrue(
+            any("paragraph 1/2" in line and re.search(r"in \d+\.\d+s", line) for line in ok_lines),
+            msg=ok_lines,
+        )
+        self.assertTrue(
+            any("paragraph 2/2" in line and re.search(r"in \d+\.\d+s", line) for line in ok_lines),
+            msg=ok_lines,
+        )
+        self.assertTrue(
+            any("encoding started" in line and "codec=mp3" in line for line in ok_lines),
+            msg=ok_lines,
+        )
+        self.assertTrue(
+            any(
+                "encoding finished" in line
+                and "codec=mp3" in line
+                and re.search(r"duration=\d+\.\d+s", line)
+                and re.search(r"size=\d+ bytes", line)
+                for line in ok_lines
+            ),
+            msg=ok_lines,
+        )
+
+        fail_lines = [line for line in lines if fail_id in line]
+        self.assertTrue(
+            any("failed" in line and "synthesis exploded" in line for line in fail_lines),
+            msg=fail_lines,
+        )
+
+        cancel_lines = [line for line in cancel_buf.getvalue().splitlines() if cancel_id in line]
+        self.assertTrue(
+            any("cancelled" in line for line in cancel_lines),
+            msg=cancel_lines,
+        )
+
+    def test_job_completes_and_serves_audio_when_duration_probe_returns_none(self) -> None:
+        class FastModel:
+            sample_rate = 44100
+
+            def generate(self, text: str, **kwargs):
+                yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.2)), sample_rate=44100)
+
+        buf = io.StringIO()
+        cfg = self._config(sentence_cue_enabled=False, output_codec="mp3")
+        app = create_worker_app(
+            cfg,
+            model_loader=lambda model_id: FastModel(),
+            mlx_available_fn=lambda: True,
+            ffmpeg_available_fn=lambda: True,
+        )
+        with (
+            mock.patch(
+                "tts_playground.deepwell_worker.jobs.probe_audio_duration_seconds",
+                return_value=None,
+            ),
+            contextlib.redirect_stdout(buf),
+            TestClient(app) as client,
+        ):
+            resp = client.post(
+                "/jobs",
+                json={"item_id": "no-ffprobe", "paragraphs": ["Hello world."]},
+            )
+            self.assertEqual(resp.status_code, 202)
+            job_id = resp.json()["job_id"]
+            job = _wait_for_job(client, job_id)
+            self.assertEqual(job["status"], "completed")
+            self.assertEqual(job["state"], "completed")
+            self.assertIsNone(job["audio"]["duration_seconds"])
+            audio_resp = client.get(job["audio_url"])
+            self.assertEqual(audio_resp.status_code, 200)
+            self.assertGreater(len(audio_resp.content), 0)
+
+        lines = [line for line in buf.getvalue().splitlines() if job_id in line]
+        self.assertTrue(
+            any("encoding finished" in line and "duration=unknown" in line for line in lines),
+            msg=lines,
+        )
 
 
 class TestDeepwellWorkerConfig(unittest.TestCase):
