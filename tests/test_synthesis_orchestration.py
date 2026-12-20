@@ -31,9 +31,9 @@ class TestChunkedSynthesis(unittest.TestCase):
         st = AppState()
         st.gemini_api_key = "TEST_KEY"
 
-        p1 = " ".join(["alpha"] * 130) + "."
-        p2 = " ".join(["beta"] * 130) + "."
-        p3 = " ".join(["gamma"] * 130) + "."
+        p1 = " ".join(["alpha"] * 460) + "."
+        p2 = " ".join(["beta"] * 460) + "."
+        p3 = " ".join(["gamma"] * 460) + "."
         calls: list[str] = []
 
         async def fake_google(req: SynthesisRequest, api_key: str) -> SynthesisResult:
@@ -130,6 +130,41 @@ class TestChunkedSynthesis(unittest.TestCase):
 
         self.assertEqual(attempts, 1)
         self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_wpm_guard_retries_outlier_chunk_and_keeps_closest(self) -> None:
+        st = AppState()
+        st.gemini_api_key = "TEST_KEY"
+
+        # Three 460-word chunks -> 3 Google chunks.
+        # Chunks 1 & 2 take 2.0s each (same baseline WPM).
+        # Chunk 3 first comes back way too fast (1.0s = 2x WPM), then retry returns 2.05s (within 15%).
+        p1 = " ".join(["one"] * 460) + "."
+        p2 = " ".join(["two"] * 460) + "."
+        p3 = " ".join(["three"] * 460) + "."
+
+        durations = [2.0, 2.0, 1.0, 2.05]
+        call_count = 0
+
+        async def variable_pace_google(req: SynthesisRequest, api_key: str) -> SynthesisResult:
+            nonlocal call_count
+            dur = durations[call_count]
+            call_count += 1
+            return _make_wav_result(req.text, duration_sec=dur)
+
+        req = SynthesisRequest(
+            provider="google",
+            model="gemini-3.8-flash-tts",
+            text=f"{p1}\n\n{p2}\n\n{p3}",
+            voice="Leda",
+        )
+        with patch("tts_playground.api.synthesize_google", side_effect=variable_pace_google):
+            take = asyncio.run(perform_synthesis(req, st))
+
+        self.assertEqual(call_count, 4)
+        self.assertEqual(take.chunk_count, 3)
+        self.assertIn("wpm_retries=1", take.notes)
+        # 2.0 + 0.18 + 2.0 + 0.18 + 2.05 = 6.41s
+        self.assertAlmostEqual(take.duration_seconds or 0.0, 6.41, places=2)
 
 
 if __name__ == "__main__":

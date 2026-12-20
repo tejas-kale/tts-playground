@@ -124,6 +124,49 @@ class TestRedesignedUI(unittest.TestCase):
         self.assertEqual(body["plan"]["voice"], "Leda")
         self.assertEqual(len(body["plan"]["adaptation_steps"]), 2)
 
+    def test_ui_plan_openrouter_uses_openrouter_key_without_gemini_key(self) -> None:
+        self.state.gemini_api_key = ""
+        self.state.openrouter_api_key = "OR_TEST_KEY"
+
+        captured: dict[str, object] = {}
+
+        async def fake_openrouter_call(api_key: str, planner_model: str, prompt: str) -> str:
+            captured["api_key"] = api_key
+            captured["planner_model"] = planner_model
+            return json.dumps(
+                {
+                    "model": "openai/gpt-4o-mini-tts",
+                    "voice": "coral",
+                    "style_instructions": "Warm and clear.",
+                    "speed": 1.0,
+                    "response_format": "mp3",
+                    "multi_speaker": False,
+                    "speaker1_name": "Maya",
+                    "speaker1_voice": "Zephyr",
+                    "speaker2_name": "Alex",
+                    "speaker2_voice": "Charon",
+                    "pronunciation_rules": [],
+                    "adapted_script": "Hello from OpenRouter.",
+                    "adaptation_steps": ["Kept source text as-is"],
+                    "rationale": "Coral fits well.",
+                }
+            )
+
+        with patch("tts_playground.planner._call_openrouter_planner", side_effect=fake_openrouter_call):
+            resp = self.client.post(
+                "/ui/plan",
+                data={
+                    "provider": "openrouter",
+                    "source_text": "Hello from OpenRouter.",
+                    "narration_prompt": "Warm narration",
+                },
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(captured["api_key"], "OR_TEST_KEY")
+        self.assertIn("Planned Narration", resp.text)
+        self.assertIn("Hello from OpenRouter.", resp.text)
+
 
 if __name__ == "__main__":
     unittest.main()

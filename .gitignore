@@ -18,5 +18,6 @@ wheels/
 .env.local
 .sesskey
 .cache/
+notebooks/outputs/
 *.wav
 *.mp3

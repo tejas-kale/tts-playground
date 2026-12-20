@@ -1,20 +1,24 @@
-"""LLM narration planner powered by Gemini Flash-Lite (structured JSON output)."""
+"""LLM narration planner (Google AI Studio or OpenRouter, structured JSON output)."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import re
 from dataclasses import asdict, dataclass, field
 
+import httpx
 from pydantic import BaseModel, Field
 
-from tts_playground.catalog import GEMINI_VOICES, ModelInfo
-from tts_playground.chunking import chunk_script
+from tts_playground.catalog import GEMINI_VOICES, ModelInfo, normalize_provider
+from tts_playground.chunking import chunk_script_for_provider
 from tts_playground.providers.base import ProviderError
+from tts_playground.providers.openrouter import OPENROUTER_BASE_URL
 from tts_playground.text_processing import format_pronunciation_rules
 
 DEFAULT_PLANNER_MODEL = "gemini-flash-lite-latest"
+DEFAULT_OPENROUTER_PLANNER_MODEL = "google/gemini-2.5-flash-lite"
 
 
 class _PronunciationPairSchema(BaseModel):
@@ -26,7 +30,7 @@ class _RawPlanSchema(BaseModel):
     model: str = Field(description="Exact model ID chosen from the provided catalog.")
     voice: str = Field(description="Exact voice ID for single-speaker narration from the chosen model's voices.")
     style_instructions: str = Field(
-        description="Director's Notes / delivery instructions steering tone, pacing, room acoustics, and accent."
+        description="Concise 1-sentence delivery style cue steering tone and steady pacing (no Markdown headings or bullet lists)."
     )
     speed: float = Field(
         default=1.0,
@@ -84,15 +88,23 @@ class NarrationPlan:
         return asdict(self)
 
 
-def resolve_planner_model(explicit: str | None = None) -> str:
+def resolve_planner_model(explicit: str | None = None, provider: str = "google") -> str:
     if explicit and explicit.strip():
         return explicit.strip()
+    if provider == "openrouter":
+        env_model = (os.getenv("OPENROUTER_PLANNER_MODEL") or "").strip()
+        return env_model or DEFAULT_OPENROUTER_PLANNER_MODEL
     env_model = (os.getenv("GEMINI_PLANNER_MODEL") or "").strip()
     return env_model or DEFAULT_PLANNER_MODEL
 
 
 def _format_catalog_for_prompt(provider: str, models: list[ModelInfo]) -> str:
-    lines: list[str] = [f"Provider: {'Google AI Studio (Gemini TTS)' if provider == 'google' else 'OpenRouter'}"]
+    provider_names = {
+        "google": "Google AI Studio (Gemini TTS)",
+        "openrouter": "OpenRouter",
+        "mlx": "Local MLX (Apple Silicon)",
+    }
+    lines: list[str] = [f"Provider: {provider_names.get(provider, provider)}"]
     lines.append("Available models and voices:")
     for m in models:
         caps = []
@@ -131,20 +143,39 @@ def _build_planner_prompt(
     direction = narration_prompt.strip() or (
         "Clear, engaging, natural narration well-suited to the tone and structure of the source text."
     )
-    provider_rules = (
-        "- You MAY enable `multi_speaker=true` ONLY if the narration prompt explicitly asks for a "
-        "2-speaker conversation, interview, or two-host podcast; in that case, format `adapted_script` "
-        "lines as `Speaker1: ...` / `Speaker2: ...` matching `speaker1_name` and `speaker2_name`, and "
-        "pick two distinct Gemini voices.\n"
-        "- You may sparingly use inline Gemini vocal cues (`<short pause>`, `<long pause>`, `<breath>`, "
-        "`<sigh>`, `<soft laugh>`) when they genuinely elevate the delivery.\n"
-        "- Always set `speed` to 1.0 and `response_format` to `wav`."
-        if provider == "google"
-        else "- Always set `multi_speaker` to false.\n"
-        "- Do NOT insert Gemini `<short pause>` angle-bracket tags; use natural punctuation (`...`, `—`) instead.\n"
-        "- Choose `speed` between 0.5 and 2.0 (default 1.0 unless the prompt asks for faster/slower pacing).\n"
-        "- Choose `response_format` from the chosen model's supported formats (prefer `mp3` unless lossless `wav` is requested)."
-    )
+    if provider == "google":
+        provider_rules = (
+            "- Write `style_instructions` as ONE concise sentence describing tone, energy, and steady pacing "
+            "(e.g. 'Warm, unhurried audiobook narrator with calm, even pacing.'). Do NOT write multi-line "
+            "Director's Notes, Markdown headings, or 'Audio Profile:' blocks — long prompts cause tempo drift across chunks.\n"
+            "- You MAY enable `multi_speaker=true` ONLY if the narration prompt explicitly asks for a "
+            "2-speaker conversation, interview, or two-host podcast; in that case, format `adapted_script` "
+            "lines as `Speaker1: ...` / `Speaker2: ...` matching `speaker1_name` and `speaker2_name`, and "
+            "pick two distinct Gemini voices.\n"
+            "- You may sparingly use inline Gemini vocal cues (`<short pause>`, `<long pause>`, `<breath>`, "
+            "`<sigh>`, `<soft laugh>`) when they genuinely elevate the delivery.\n"
+            "- Always set `speed` to 1.0 and `response_format` to `wav`."
+        )
+    elif provider == "mlx":
+        provider_rules = (
+            "- Always set `speed` to 1.0 and `response_format` to `wav`.\n"
+            "- You MAY enable `multi_speaker=true` when the narration prompt asks for a 2-speaker conversation, "
+            "interview, or two-host discussion; in that case, format `adapted_script` lines as "
+            "`Speaker1: ...` / `Speaker2: ...` matching `speaker1_name` and `speaker2_name` (the backend converts "
+            "these into Fish Drama 3 `<|speaker:0|>` and `<|speaker:1|>` tags automatically).\n"
+            "- Fish Audio Drama 3 is steered strictly by short inline square-bracket delivery cues inside "
+            "`adapted_script` (for example `[warm]`, `[calm]`, `[confident]`, `[sighs]`, `[chuckles]`, `[whispers]`). "
+            "Start with a concise mood/delivery cue matching the prompt (such as Warm Podcast, Crisp Keynote, or Calm Audiobook) "
+            "and sprinkle sparing inline cues where natural. Do NOT insert Gemini angle-bracket tags like `<short pause>`.\n"
+            "- Keep `style_instructions` as a brief 1-sentence summary of the chosen delivery."
+        )
+    else:
+        provider_rules = (
+            "- Always set `multi_speaker` to false.\n"
+            "- Do NOT insert Gemini `<short pause>` angle-bracket tags; use natural punctuation (`...`, `—`) instead.\n"
+            "- Choose `speed` between 0.5 and 2.0 (default 1.0 unless the prompt asks for faster/slower pacing).\n"
+            "- Choose `response_format` from the chosen model's supported formats (prefer `mp3` unless lossless `wav` is requested)."
+        )
 
     return (
         "You are an expert audio producer and Text-to-Speech director.\n"
@@ -202,6 +233,84 @@ def _call_gemini_planner_sync(api_key: str, planner_model: str, prompt: str) -> 
     return text
 
 
+def _strip_json_fences(raw: str) -> str:
+    stripped = raw.strip()
+    match = re.match(r"^```(?:json)?\s*\n?(.*?)\n?```$", stripped, flags=re.DOTALL | re.IGNORECASE)
+    return match.group(1).strip() if match else stripped
+
+
+async def _call_openrouter_planner(api_key: str, planner_model: str, prompt: str) -> str:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "http://localhost:8000",
+        "X-Title": "TTS Playground",
+    }
+    payload = {
+        "model": planner_model,
+        "messages": [
+            {
+                "role": "system",
+                "content": "Return only a single valid JSON object matching the requested schema.",
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.3,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "narration_plan",
+                "schema": _RawPlanSchema.model_json_schema(),
+            },
+        },
+    }
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                f"{OPENROUTER_BASE_URL}/chat/completions",
+                headers=headers,
+                json=payload,
+            )
+    except httpx.HTTPError as exc:
+        raise ProviderError(f"OpenRouter planner ({planner_model}) network error: {exc}", status_code=502) from exc
+
+    if resp.status_code >= 400:
+        detail = resp.text.strip()
+        try:
+            err_json = resp.json()
+            if isinstance(err_json, dict):
+                err_obj = err_json.get("error")
+                if isinstance(err_obj, dict) and err_obj.get("message"):
+                    detail = str(err_obj["message"])
+                elif err_obj:
+                    detail = str(err_obj)
+        except Exception:
+            pass
+        raise ProviderError(
+            f"OpenRouter planner ({planner_model}) returned HTTP {resp.status_code}: {detail[:300]}",
+            status_code=resp.status_code if 400 <= resp.status_code < 500 else 502,
+        )
+
+    try:
+        body = resp.json()
+        choices = body.get("choices") or []
+        message = choices[0].get("message") if choices else {}
+        content = message.get("content") if isinstance(message, dict) else ""
+        if isinstance(content, list):
+            content = "".join(
+                str(part.get("text") or "")
+                for part in content
+                if isinstance(part, dict)
+            )
+        text = _strip_json_fences(str(content or ""))
+    except Exception as exc:
+        raise ProviderError(f"Unexpected response from OpenRouter planner: {exc}", status_code=502) from exc
+
+    if not text:
+        raise ProviderError("OpenRouter planner returned an empty response.", status_code=502)
+    return text
+
+
 def _sanitize_plan(
     raw_json: str,
     *,
@@ -224,13 +333,15 @@ def _sanitize_plan(
     voice = parsed.voice if parsed.voice in valid_voice_ids else default_voice
 
     gemini_voice_ids = {v.id for v in GEMINI_VOICES}
-    multi_speaker = bool(parsed.multi_speaker and provider == "google" and model_info.supports_multi_speaker)
+    multi_speaker = bool(
+        parsed.multi_speaker and provider in ("google", "mlx") and model_info.supports_multi_speaker
+    )
     speaker1_name = parsed.speaker1_name.strip() or "Maya"
     speaker2_name = parsed.speaker2_name.strip() or "Alex"
     speaker1_voice = parsed.speaker1_voice if parsed.speaker1_voice in gemini_voice_ids else "Zephyr"
     speaker2_voice = parsed.speaker2_voice if parsed.speaker2_voice in gemini_voice_ids else "Charon"
 
-    if provider == "google":
+    if provider in ("google", "mlx"):
         speed = 1.0
         response_format = "wav"
     else:
@@ -250,7 +361,7 @@ def _sanitize_plan(
     if not steps:
         steps = ["Kept source text as-is with minor whitespace cleanup"]
 
-    chunks = chunk_script(adapted_script)
+    chunks = chunk_script_for_provider(adapted_script, provider)
 
     return NarrationPlan(
         provider=provider,
@@ -279,28 +390,57 @@ async def plan_narration(
     narration_prompt: str,
     provider: str,
     models: list[ModelInfo],
-    api_key: str,
+    api_key: str = "",
+    openrouter_api_key: str = "",
     planner_model: str | None = None,
 ) -> NarrationPlan:
-    """Use Gemini Flash-Lite to convert source text + narration prompt into TTS settings & spoken script."""
+    """Convert source text + narration prompt into TTS settings & spoken script.
+
+    Uses Google AI Studio when provider='google' and OpenRouter when provider='openrouter'.
+    """
     if not (source_text or "").strip():
         raise ProviderError("Please paste text or upload a Markdown document first.", status_code=400)
-    if not (api_key or "").strip():
-        raise ProviderError(
-            "Missing GEMINI_API_KEY for the LLM planner. Add your Google AI Studio key in API Keys, "
-            "or expand manual settings to synthesize directly.",
-            status_code=400,
-        )
 
-    clean_provider = "openrouter" if provider == "openrouter" else "google"
-    resolved_model = resolve_planner_model(planner_model)
+    clean_provider = normalize_provider(provider)
     prompt = _build_planner_prompt(
         source_text=source_text,
         narration_prompt=narration_prompt,
         provider=clean_provider,
         models=models,
     )
-    raw_json = await asyncio.to_thread(_call_gemini_planner_sync, api_key.strip(), resolved_model, prompt)
+
+    if clean_provider == "openrouter":
+        resolved_model = resolve_planner_model(planner_model, provider="openrouter")
+        if not (openrouter_api_key or "").strip():
+            raise ProviderError(
+                "Missing OPENROUTER_API_KEY for the OpenRouter planner. Add your OpenRouter key in API Keys, "
+                "or expand manual settings to synthesize directly.",
+                status_code=400,
+            )
+        raw_json = await _call_openrouter_planner(openrouter_api_key.strip(), resolved_model, prompt)
+    elif clean_provider == "mlx":
+        if (openrouter_api_key or "").strip():
+            resolved_model = resolve_planner_model(planner_model, provider="openrouter")
+            raw_json = await _call_openrouter_planner(openrouter_api_key.strip(), resolved_model, prompt)
+        elif (api_key or "").strip():
+            resolved_model = resolve_planner_model(planner_model, provider="google")
+            raw_json = await asyncio.to_thread(_call_gemini_planner_sync, api_key.strip(), resolved_model, prompt)
+        else:
+            raise ProviderError(
+                "No planner API key configured. Click 'Continue with manual settings' to synthesize locally with MLX without any API key, "
+                "or add an OpenRouter/Gemini key for LLM planning.",
+                status_code=400,
+            )
+    else:
+        resolved_model = resolve_planner_model(planner_model, provider="google")
+        if not (api_key or "").strip():
+            raise ProviderError(
+                "Missing GEMINI_API_KEY for the LLM planner. Add your Google AI Studio key in API Keys, "
+                "or expand manual settings to synthesize directly.",
+                status_code=400,
+            )
+        raw_json = await asyncio.to_thread(_call_gemini_planner_sync, api_key.strip(), resolved_model, prompt)
+
     return _sanitize_plan(
         raw_json,
         provider=clean_provider,

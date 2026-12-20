@@ -14,6 +14,12 @@ CHAR_LIMIT = 1900
 TARGET_WORDS = 120
 HARD_CUT_WORDS = 200
 
+# Larger chunks for Gemini TTS to reduce independent chunk boundaries and tempo drift
+GEMINI_WORD_LIMIT = 700
+GEMINI_CHAR_LIMIT = 4500
+GEMINI_TARGET_WORDS = 450
+GEMINI_HARD_CUT_WORDS = 400
+
 _ABBREVIATIONS: frozenset[str] = frozenset(
     {"mr.", "mrs.", "ms.", "dr.", "prof.", "st.", "e.g.", "i.e.", "vs.", "etc."}
 )
@@ -25,8 +31,8 @@ def _word_count(text: str) -> int:
     return len(text.split())
 
 
-def _fits(text: str) -> bool:
-    return _word_count(text) <= WORD_LIMIT and len(text) <= CHAR_LIMIT
+def _fits(text: str, *, word_limit: int = WORD_LIMIT, char_limit: int = CHAR_LIMIT) -> bool:
+    return _word_count(text) <= word_limit and len(text) <= char_limit
 
 
 def _ends_sentence(token: str) -> bool:
@@ -58,16 +64,21 @@ def _split_sentences(block: str) -> list[str]:
     return sentences
 
 
-def _hard_cut_words(text: str) -> list[str]:
-    """Fallback for an oversized single sentence: cut at HARD_CUT_WORDS while respecting CHAR_LIMIT."""
+def _hard_cut_words(
+    text: str,
+    *,
+    hard_cut_words: int = HARD_CUT_WORDS,
+    char_limit: int = CHAR_LIMIT,
+) -> list[str]:
+    """Fallback for an oversized single sentence: cut at hard_cut_words while respecting char_limit."""
     tokens = text.split()
     pieces: list[str] = []
     i = 0
     while i < len(tokens):
-        batch = tokens[i : i + HARD_CUT_WORDS]
+        batch = tokens[i : i + hard_cut_words]
         candidate = " ".join(batch)
-        # If extraordinarily long tokens exceed CHAR_LIMIT, shrink batch to fit
-        while len(candidate) > CHAR_LIMIT and len(batch) > 1:
+        # If extraordinarily long tokens exceed char_limit, shrink batch to fit
+        while len(candidate) > char_limit and len(batch) > 1:
             batch = batch[:-1]
             candidate = " ".join(batch)
         pieces.append(candidate)
@@ -75,22 +86,28 @@ def _hard_cut_words(text: str) -> list[str]:
     return pieces
 
 
-def _split_oversized_block(block: str) -> list[str]:
-    """Split a block exceeding WORD_LIMIT/CHAR_LIMIT by sentence, packing up to limits."""
+def _split_oversized_block(
+    block: str,
+    *,
+    word_limit: int = WORD_LIMIT,
+    char_limit: int = CHAR_LIMIT,
+    hard_cut_words: int = HARD_CUT_WORDS,
+) -> list[str]:
+    """Split a block exceeding word_limit/char_limit by sentence, packing up to limits."""
     raw_sentences = _split_sentences(block)
     pieces: list[str] = []
     for sent in raw_sentences:
-        if _fits(sent):
+        if _fits(sent, word_limit=word_limit, char_limit=char_limit):
             pieces.append(sent)
         else:
-            pieces.extend(_hard_cut_words(sent))
+            pieces.extend(_hard_cut_words(sent, hard_cut_words=hard_cut_words, char_limit=char_limit))
 
     packed: list[str] = []
     cur: str | None = None
     for piece in pieces:
         if cur is not None:
             joined = f"{cur} {piece}"
-            if _fits(joined):
+            if _fits(joined, word_limit=word_limit, char_limit=char_limit):
                 cur = joined
             else:
                 packed.append(cur)
@@ -102,15 +119,21 @@ def _split_oversized_block(block: str) -> list[str]:
     return packed
 
 
-def chunk_script(text: str) -> list[str]:
-    """Chunk a spoken script using Deepwell's block-aware packing rules.
+def chunk_script(
+    text: str,
+    *,
+    target_words: int = TARGET_WORDS,
+    word_limit: int = WORD_LIMIT,
+    char_limit: int = CHAR_LIMIT,
+    hard_cut_words: int = HARD_CUT_WORDS,
+) -> list[str]:
+    """Chunk a spoken script using block-aware packing rules.
 
     - Splits on blank lines into paragraph/heading blocks.
-    - Packs whole blocks together up to ~120 words (`TARGET_WORDS`), never exceeding
-      350 words (`WORD_LIMIT`) or 1,900 characters (`CHAR_LIMIT`).
+    - Packs whole blocks together up to `target_words`, never exceeding
+      `word_limit` or `char_limit`.
     - Splits oversized blocks on sentence boundaries (preserving abbreviations/initials),
-      falling back to 200-word hard cuts if a single sentence exceeds the limits.
-    - Omits Deepwell's 14-word fast-start first chunk because chunks are stitched before playback.
+      falling back to `hard_cut_words` hard cuts if a single sentence exceeds the limits.
     """
     cleaned = (text or "").strip()
     if not cleaned:
@@ -134,22 +157,53 @@ def chunk_script(text: str) -> list[str]:
             cur = None
 
     for block in blocks:
-        pieces = [block] if _fits(block) else _split_oversized_block(block)
+        pieces = (
+            [block]
+            if _fits(block, word_limit=word_limit, char_limit=char_limit)
+            else _split_oversized_block(
+                block,
+                word_limit=word_limit,
+                char_limit=char_limit,
+                hard_cut_words=hard_cut_words,
+            )
+        )
         for piece in pieces:
             if cur is not None:
                 joined = f"{cur}\n\n{piece}"
-                if _word_count(cur) < TARGET_WORDS and _fits(joined):
+                if _word_count(cur) < target_words and _fits(joined, word_limit=word_limit, char_limit=char_limit):
                     cur = joined
                 else:
                     close()
                     cur = piece
             else:
                 cur = piece
-        if cur is not None and _word_count(cur) >= TARGET_WORDS:
+        if cur is not None and _word_count(cur) >= target_words:
             close()
 
     close()
     return out
+
+
+def chunk_script_for_provider(text: str, provider: str) -> list[str]:
+    """Chunk a script using provider-appropriate sizes.
+
+    - Google Gemini TTS uses larger chunks to cut stateless boundary drift.
+    - Local MLX (Fish Audio Drama 3) chunks internally while keeping prior turns
+      as voice/pacing history, so the full script is passed in one piece.
+    - OpenRouter uses the default 120-word target / 1,900-char cap.
+    """
+    if provider == "mlx":
+        cleaned = (text or "").strip()
+        return [cleaned] if cleaned else []
+    if provider == "google":
+        return chunk_script(
+            text,
+            target_words=GEMINI_TARGET_WORDS,
+            word_limit=GEMINI_WORD_LIMIT,
+            char_limit=GEMINI_CHAR_LIMIT,
+            hard_cut_words=GEMINI_HARD_CUT_WORDS,
+        )
+    return chunk_script(text)
 
 
 def chunk_cache_key(

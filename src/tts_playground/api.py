@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import re
+import statistics
 import time
 from dataclasses import asdict
 
@@ -13,19 +14,23 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from tts_playground.catalog import SCENARIO_PRESETS
-from tts_playground.chunking import chunk_cache_key, chunk_script, stitch_mp3, stitch_wav
+from tts_playground.chunking import chunk_cache_key, chunk_script_for_provider, stitch_mp3, stitch_wav
 from tts_playground.planner import plan_narration
 from tts_playground.providers import (
     ProviderError,
     SynthesisRequest,
     SynthesisResult,
     synthesize_google,
+    synthesize_mlx,
     synthesize_openrouter,
 )
 from tts_playground.store import AppState, Take, state as default_state
 from tts_playground.text_processing import estimate_wav_duration_seconds
 
 RETRY_DELAYS_SECONDS: tuple[float, ...] = (1.0, 2.5)
+WPM_DRIFT_TOLERANCE = 0.15
+WPM_MAX_RETRIES = 2
+WPM_MIN_WORDS = 15
 
 
 class KeysPayload(BaseModel):
@@ -39,12 +44,12 @@ class KeysPayload(BaseModel):
 class PlanPayload(BaseModel):
     source_text: str = Field(min_length=1, max_length=200000)
     narration_prompt: str = Field(default="")
-    provider: str = Field(default="google", pattern="^(google|openrouter)$")
+    provider: str = Field(default="google", pattern="^(google|openrouter|mlx)$")
     planner_model: str | None = None
 
 
 class SynthesizePayload(BaseModel):
-    provider: str = Field(default="google", pattern="^(google|openrouter)$")
+    provider: str = Field(default="google", pattern="^(google|openrouter|mlx)$")
     model: str = Field(min_length=1)
     text: str = Field(min_length=1, max_length=200000)
     voice: str = Field(default="Kore")
@@ -67,6 +72,14 @@ def _is_retryable(exc: ProviderError) -> bool:
     return exc.status_code == 429 or exc.status_code >= 500
 
 
+def _chunk_wpm(chunk_text: str, result: SynthesisResult) -> float | None:
+    """Return words-per-minute for a synthesized chunk when duration and length are meaningful."""
+    words = len(chunk_text.split())
+    if words < WPM_MIN_WORDS or not result.duration_seconds or result.duration_seconds <= 0:
+        return None
+    return (words / result.duration_seconds) * 60.0
+
+
 async def _synthesize_chunk_with_retry(
     chunk_req: SynthesisRequest,
     app_state: AppState,
@@ -78,6 +91,8 @@ async def _synthesize_chunk_with_retry(
                 return await synthesize_google(chunk_req, app_state.gemini_api_key)
             if chunk_req.provider == "openrouter":
                 return await synthesize_openrouter(chunk_req, app_state.openrouter_api_key)
+            if chunk_req.provider == "mlx":
+                return await synthesize_mlx(chunk_req)
             raise ProviderError(f"Unsupported provider: {chunk_req.provider}", status_code=400)
         except ProviderError as exc:
             if not _is_retryable(exc) or attempt >= len(RETRY_DELAYS_SECONDS):
@@ -96,23 +111,26 @@ async def perform_synthesis(req: SynthesisRequest, app_state: AppState) -> Take:
     """
     if not req.text.strip():
         raise ProviderError("Please enter some text to synthesize.", status_code=400)
-    if req.provider not in ("google", "openrouter"):
+    if req.provider not in ("google", "openrouter", "mlx"):
         raise ProviderError(f"Unsupported provider: {req.provider}", status_code=400)
 
-    is_multi = req.multi_speaker and req.provider == "google"
-    speaker_summary = (
-        f"{req.speaker1_name} ({req.speaker1_voice}) & {req.speaker2_name} ({req.speaker2_voice})"
-        if is_multi
-        else req.voice
-    )
+    is_multi = req.multi_speaker and req.provider in ("google", "mlx")
+    if is_multi and req.provider == "mlx":
+        speaker_summary = f"{req.speaker1_name} (<|speaker:0|>) & {req.speaker2_name} (<|speaker:1|>)"
+    elif is_multi:
+        speaker_summary = f"{req.speaker1_name} ({req.speaker1_voice}) & {req.speaker2_name} ({req.speaker2_voice})"
+    else:
+        speaker_summary = req.voice
 
-    chunks = chunk_script(req.text)
+    chunks = chunk_script_for_provider(req.text, req.provider)
     if not chunks:
         raise ProviderError("Please enter some text to synthesize.", status_code=400)
 
     started = time.perf_counter()
     chunk_results: list[SynthesisResult] = []
+    prior_wpms: list[float] = []
     cache_hits = 0
+    wpm_retries = 0
 
     for chunk_text in chunks:
         cache_key = chunk_cache_key(
@@ -121,7 +139,7 @@ async def perform_synthesis(req: SynthesisRequest, app_state: AppState) -> Take:
             voice_spec=speaker_summary,
             style_instructions=req.style_instructions,
             speed=req.speed if req.provider == "openrouter" else 1.0,
-            response_format="wav" if req.provider == "google" else (req.response_format or "mp3"),
+            response_format="wav" if req.provider in ("google", "mlx") else (req.response_format or "mp3"),
             chunk_text=chunk_text,
             pronunciation_rules_raw=req.pronunciation_rules_raw,
             strip_gemini_tags=req.strip_gemini_tags if req.provider == "openrouter" else False,
@@ -129,13 +147,37 @@ async def perform_synthesis(req: SynthesisRequest, app_state: AppState) -> Take:
         cached = app_state.get_cached_chunk(cache_key)
         if cached is not None:
             chunk_results.append(cached)
+            cached_wpm = _chunk_wpm(chunk_text, cached)
+            if cached_wpm is not None:
+                prior_wpms.append(cached_wpm)
             cache_hits += 1
             continue
 
         chunk_req = dataclasses.replace(req, text=chunk_text)
         res = await _synthesize_chunk_with_retry(chunk_req, app_state)
-        app_state.put_cached_chunk(cache_key, res)
-        chunk_results.append(res)
+        best_res = res
+        best_wpm = _chunk_wpm(chunk_text, res)
+
+        if len(prior_wpms) >= 2 and best_wpm is not None:
+            median_wpm = statistics.median(prior_wpms)
+            best_diff = abs(best_wpm - median_wpm) / median_wpm
+            retries_used = 0
+            while best_diff > WPM_DRIFT_TOLERANCE and retries_used < WPM_MAX_RETRIES:
+                candidate = await _synthesize_chunk_with_retry(chunk_req, app_state)
+                retries_used += 1
+                wpm_retries += 1
+                cand_wpm = _chunk_wpm(chunk_text, candidate)
+                if cand_wpm is not None:
+                    cand_diff = abs(cand_wpm - median_wpm) / median_wpm
+                    if cand_diff < best_diff:
+                        best_res = candidate
+                        best_wpm = cand_wpm
+                        best_diff = cand_diff
+
+        if best_wpm is not None:
+            prior_wpms.append(best_wpm)
+        app_state.put_cached_chunk(cache_key, best_res)
+        chunk_results.append(best_res)
 
     total_latency_ms = int((time.perf_counter() - started) * 1000)
     first = chunk_results[0]
@@ -161,8 +203,11 @@ async def perform_synthesis(req: SynthesisRequest, app_state: AppState) -> Take:
                 applied_pronunciations.append(item)
 
     notes = first.notes
-    if len(chunks) > 1 or cache_hits > 0:
-        notes = f"{notes} | chunks={len(chunks)}, cached={cache_hits}".strip(" |")
+    if len(chunks) > 1 or cache_hits > 0 or wpm_retries > 0:
+        extra = f"chunks={len(chunks)}, cached={cache_hits}"
+        if wpm_retries > 0:
+            extra += f", wpm_retries={wpm_retries}"
+        notes = f"{notes} | {extra}".strip(" |")
 
     return app_state.add_take(
         provider=req.provider,
@@ -217,7 +262,7 @@ def create_api_app(app_state: AppState | None = None) -> FastAPI:
 
     @api.get("/models")
     async def list_models(
-        provider: str | None = Query(default=None, pattern="^(google|openrouter)$"),
+        provider: str | None = Query(default=None, pattern="^(google|openrouter|mlx)$"),
         refresh: bool = Query(default=False),
     ) -> dict[str, object]:
         if refresh and (provider is None or provider == "openrouter"):
@@ -230,9 +275,12 @@ def create_api_app(app_state: AppState | None = None) -> FastAPI:
                 "openrouter": [asdict(m) for m in st.get_models("openrouter")],
                 "openrouter_live": st.openrouter_live,
             }
+        if provider == "mlx":
+            return {"mlx": [asdict(m) for m in st.get_models("mlx")]}
         return {
             "google": [asdict(m) for m in st.get_models("google")],
             "openrouter": [asdict(m) for m in st.get_models("openrouter")],
+            "mlx": [asdict(m) for m in st.get_models("mlx")],
             "openrouter_live": st.openrouter_live,
         }
 
@@ -249,6 +297,7 @@ def create_api_app(app_state: AppState | None = None) -> FastAPI:
                 provider=payload.provider,
                 models=st.get_models(payload.provider),
                 api_key=st.gemini_api_key,
+                openrouter_api_key=st.openrouter_api_key,
                 planner_model=payload.planner_model,
             )
         except ProviderError as exc:

@@ -100,7 +100,7 @@ class TestNarrationPlanner(unittest.TestCase):
         }
 
         with patch(
-            "tts_playground.planner._call_gemini_planner_sync",
+            "tts_playground.planner._call_openrouter_planner",
             return_value=json.dumps(fake_payload),
         ):
             plan = asyncio.run(
@@ -109,7 +109,7 @@ class TestNarrationPlanner(unittest.TestCase):
                     narration_prompt="Crisp executive briefing, fast pace",
                     provider="openrouter",
                     models=list(OPENROUTER_FALLBACK_MODELS),
-                    api_key="TEST_KEY",
+                    openrouter_api_key="TEST_KEY",
                 )
             )
 
@@ -119,6 +119,53 @@ class TestNarrationPlanner(unittest.TestCase):
         self.assertEqual(plan.speed, 2.0)
         self.assertFalse(plan.multi_speaker)
         self.assertEqual(plan.response_format, "mp3")
+
+    def test_openrouter_plan_uses_openrouter_without_gemini_key(self) -> None:
+        fake_payload = {
+            "model": "openai/gpt-4o-mini-tts",
+            "voice": "coral",
+            "style_instructions": "Warm and clear.",
+            "speed": 1.0,
+            "response_format": "mp3",
+            "multi_speaker": False,
+            "speaker1_name": "Maya",
+            "speaker1_voice": "Zephyr",
+            "speaker2_name": "Alex",
+            "speaker2_voice": "Charon",
+            "pronunciation_rules": [],
+            "adapted_script": "Hello world.",
+            "adaptation_steps": ["Kept source text as-is"],
+            "rationale": "Coral fits a warm narration style.",
+        }
+
+        async def fake_openrouter_call(api_key: str, planner_model: str, prompt: str) -> str:
+            self.assertEqual(api_key, "OR_KEY")
+            return json.dumps(fake_payload)
+
+        with (
+            patch(
+                "tts_playground.planner._call_gemini_planner_sync",
+                side_effect=AssertionError("Gemini planner must not be called for OpenRouter"),
+            ),
+            patch(
+                "tts_playground.planner._call_openrouter_planner",
+                side_effect=fake_openrouter_call,
+            ),
+        ):
+            plan = asyncio.run(
+                plan_narration(
+                    source_text="Hello world.",
+                    narration_prompt="Warm narration",
+                    provider="openrouter",
+                    models=list(OPENROUTER_FALLBACK_MODELS),
+                    api_key="",
+                    openrouter_api_key="OR_KEY",
+                )
+            )
+
+        self.assertEqual(plan.provider, "openrouter")
+        self.assertEqual(plan.model, "openai/gpt-4o-mini-tts")
+        self.assertEqual(plan.voice, "coral")
 
 
 if __name__ == "__main__":

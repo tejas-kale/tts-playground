@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 
 from fasthtml.common import Button, Div, Mount, P, Request, fast_app
 
 from tts_playground.api import create_api_app, perform_synthesis
-from tts_playground.chunking import chunk_script
+from tts_playground.catalog import normalize_provider
+from tts_playground.chunking import chunk_script_for_provider
 from tts_playground.planner import NarrationPlan, plan_narration
 from tts_playground.providers import ProviderError, SynthesisRequest
 from tts_playground.store import AppState, state as default_state
@@ -48,7 +50,7 @@ def create_app(app_state: AppState | None = None):
         speaker2_name: str = "Alex",
         speaker2_voice: str = "Charon",
     ):
-        clean_provider = "openrouter" if provider == "openrouter" else "google"
+        clean_provider = normalize_provider(provider)
         models = st.get_models(clean_provider)
         if not models:
             return Div("No models available for this provider.", id="voice-section", cls="error-banner")
@@ -56,7 +58,7 @@ def create_app(app_state: AppState | None = None):
         return render_voice_section(
             selected,
             selected_voice=voice,
-            multi_speaker=bool(multi_speaker) and clean_provider == "google",
+            multi_speaker=bool(multi_speaker) and clean_provider in ("google", "mlx"),
             speaker1_name=speaker1_name or "Maya",
             speaker1_voice=speaker1_voice or "Zephyr",
             speaker2_name=speaker2_name or "Alex",
@@ -76,7 +78,7 @@ def create_app(app_state: AppState | None = None):
     @rt("/ui/plan", methods=["POST"])
     async def ui_plan(request: Request):
         form = await request.form()
-        provider = "openrouter" if str(form.get("provider") or "google") == "openrouter" else "google"
+        provider = normalize_provider(str(form.get("provider") or "google"))
         source_text = str(form.get("source_text") or "")
         narration_prompt = str(form.get("narration_prompt") or "")
 
@@ -87,6 +89,7 @@ def create_app(app_state: AppState | None = None):
                 provider=provider,
                 models=st.get_models(provider),
                 api_key=st.gemini_api_key,
+                openrouter_api_key=st.openrouter_api_key,
             )
         except ProviderError as exc:
             return Div(
@@ -119,7 +122,7 @@ def create_app(app_state: AppState | None = None):
     @rt("/ui/manual-plan", methods=["POST"])
     async def ui_manual_plan(request: Request):
         form = await request.form()
-        provider = "openrouter" if str(form.get("provider") or "google") == "openrouter" else "google"
+        provider = normalize_provider(str(form.get("provider") or "google"))
         source_text = str(form.get("source_text") or "").strip()
         narration_prompt = str(form.get("narration_prompt") or "").strip()
         models = st.get_models(provider)
@@ -127,7 +130,33 @@ def create_app(app_state: AppState | None = None):
             return Div("No models available for this provider.", cls="error-banner")
         default_model = models[0]
         default_voice = default_model.voices[0].id if default_model.voices else "default"
-        chunks = chunk_script(source_text)
+        multi_speaker = False
+        adapted_script = source_text
+        steps = ["Manual mode — no automatic text adaptation applied"]
+        if provider == "mlx" and narration_prompt:
+            low = narration_prompt.lower()
+            if (
+                "two-speaker" in low
+                or "two-host" in low
+                or "2-speaker" in low
+                or "dialogue" in low
+                or re.search(r"\bconversation\b", low)
+            ):
+                multi_speaker = True
+                steps = ["Manual MLX mode — enabled 2-speaker dialogue (<|speaker:0|>/<|speaker:1|>)"]
+            elif not adapted_script.lstrip().startswith("["):
+                cue = None
+                if "audiobook" in low or "unhurried" in low or "calm" in low:
+                    cue = "[calm]"
+                elif "keynote" in low or "confident" in low or "crisp" in low:
+                    cue = "[confident]"
+                elif "podcast" in low or "warm" in low or "conversational" in low:
+                    cue = "[warm]"
+                if cue:
+                    adapted_script = f"{cue} {adapted_script}"
+                    steps = [f"Manual MLX mode — added inline delivery cue {cue}"]
+
+        chunks = chunk_script_for_provider(adapted_script, provider)
 
         plan = NarrationPlan(
             provider=provider,
@@ -135,15 +164,15 @@ def create_app(app_state: AppState | None = None):
             voice=default_voice,
             style_instructions=narration_prompt,
             speed=1.0,
-            response_format="wav" if provider == "google" else default_model.default_format,
-            multi_speaker=False,
+            response_format="wav" if provider in ("google", "mlx") else default_model.default_format,
+            multi_speaker=multi_speaker,
             speaker1_name="Maya",
             speaker1_voice="Zephyr",
             speaker2_name="Alex",
             speaker2_voice="Charon",
             pronunciation_rules_raw="",
-            adapted_script=source_text,
-            adaptation_steps=["Manual mode — no automatic text adaptation applied"],
+            adapted_script=adapted_script,
+            adaptation_steps=steps,
             rationale="Manual configuration selected; edit settings and script below.",
             planner_model="manual",
             chunk_count=max(1, len(chunks)),
@@ -168,18 +197,18 @@ def create_app(app_state: AppState | None = None):
     @rt("/ui/synthesize", methods=["POST"])
     async def ui_synthesize(request: Request):
         form = await request.form()
-        provider = "openrouter" if str(form.get("provider") or "google") == "openrouter" else "google"
+        provider = normalize_provider(str(form.get("provider") or "google"))
         model = str(form.get("model") or "")
         text = str(form.get("text") or "")
         voice = str(form.get("voice") or "Kore")
         style_instructions = str(form.get("style_instructions") or "")
         pronunciation_rules_raw = str(form.get("pronunciation_rules_raw") or "")
-        multi_speaker = bool(form.get("multi_speaker")) and provider == "google"
+        multi_speaker = bool(form.get("multi_speaker")) and provider in ("google", "mlx")
         speaker1_name = str(form.get("speaker1_name") or "Maya")
         speaker1_voice = str(form.get("speaker1_voice") or "Zephyr")
         speaker2_name = str(form.get("speaker2_name") or "Alex")
         speaker2_voice = str(form.get("speaker2_voice") or "Charon")
-        response_format = str(form.get("response_format") or ("wav" if provider == "google" else "mp3"))
+        response_format = str(form.get("response_format") or ("wav" if provider in ("google", "mlx") else "mp3"))
         strip_tags = bool(form.get("strip_gemini_tags"))
         narration_prompt = str(form.get("narration_prompt") or "")
         rationale = str(form.get("rationale") or "")

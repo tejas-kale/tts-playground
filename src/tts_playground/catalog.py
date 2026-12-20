@@ -383,6 +383,43 @@ SCENARIO_PRESETS: tuple[ScenarioPreset, ...] = (
 )
 
 
+MLX_VOICES: tuple[VoiceInfo, ...] = (
+    VoiceInfo(
+        "default",
+        "Default",
+        "Expressive",
+        "Neutral",
+        "Default Fish Audio Drama 3 voice (supports inline cues like [sighs], [whispers], [laughs])",
+    ),
+)
+
+MLX_MODELS: tuple[ModelInfo, ...] = (
+    ModelInfo(
+        id="mlx-community/fish-audio-drama-3-4bit",
+        name="Fish Audio Drama 3 (4-bit MLX)",
+        provider="mlx",
+        description=(
+            "Local 35B MoE expressive speech model running on Apple Silicon via MLX (~22 GB disk, ~26 GB RAM). "
+            "Supports multi-speaker dialogue (<|speaker:0|>/<|speaker:1|>) and inline cues like [sighs], [whispers], [laughs]."
+        ),
+        supports_instructions=False,
+        supports_multi_speaker=True,
+        supports_speed=False,
+        default_format="wav",
+        formats=("wav",),
+        voices=MLX_VOICES,
+        pricing_note="Local MLX · 44.1 kHz WAV",
+    ),
+)
+
+
+def normalize_provider(raw: str | None) -> str:
+    cleaned = (raw or "google").strip().lower()
+    if cleaned in ("google", "openrouter", "mlx"):
+        return cleaned
+    return "google"
+
+
 def get_google_model(model_id: str) -> ModelInfo:
     for m in GOOGLE_MODELS:
         if m.id == model_id:
