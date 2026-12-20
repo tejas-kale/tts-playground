@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +39,8 @@ class WorkerConfig:
     output_codec: Literal["mp3", "m4a"] = "mp3"
     audio_bitrate_kbps: int = 128
     max_retained_jobs: int = 8
+    model_idle_unload_seconds: float = 180.0
+    mlx_cache_limit_mb: int = 512
 
     def __post_init__(self) -> None:
         if self.host not in LOOPBACK_HOSTS:
@@ -58,6 +61,12 @@ class WorkerConfig:
             raise ValueError(f"audio_bitrate_kbps must be positive, got {self.audio_bitrate_kbps}.")
         if self.max_retained_jobs < 1:
             raise ValueError(f"max_retained_jobs must be >= 1, got {self.max_retained_jobs}.")
+        if not math.isfinite(self.model_idle_unload_seconds) or self.model_idle_unload_seconds < 0:
+            raise ValueError(
+                f"model_idle_unload_seconds must be a finite number >= 0, got {self.model_idle_unload_seconds}."
+            )
+        if self.mlx_cache_limit_mb < 0:
+            raise ValueError(f"mlx_cache_limit_mb must be >= 0, got {self.mlx_cache_limit_mb}.")
 
     def resolved_ref_audio_path(self) -> Path | None:
         if not self.ref_audio_path or not self.ref_audio_path.strip():

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import queue
+import subprocess
+import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -31,6 +35,64 @@ def _log_progress(message: str) -> None:
 def _job_label(job: JobRecord) -> str:
     title_part = f", title={job.title!r}" if job.title else ""
     return f"item_id={job.item_id}{title_part}, paragraphs={job.total_paragraphs}"
+
+
+class SleepInhibitor:
+    """Hold a macOS ``caffeinate -i`` idle-sleep assertion while jobs are running.
+
+    Fails open cleanly on non-macOS platforms or when ``caffeinate`` is unavailable.
+    """
+
+    def __init__(
+        self,
+        *,
+        platform: str | None = None,
+        popen_fn: Callable[..., Any] | None = None,
+    ) -> None:
+        self._platform = platform if platform is not None else sys.platform
+        self._popen_fn = popen_fn or subprocess.Popen
+        self._lock = threading.Lock()
+        self._process: Any | None = None
+
+    @property
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._process is not None and self._process.poll() is None
+
+    def acquire(self) -> bool:
+        with self._lock:
+            if self._process is not None and self._process.poll() is None:
+                return True
+            if self._platform != "darwin":
+                return False
+            try:
+                self._process = self._popen_fn(
+                    ["caffeinate", "-i", "-w", str(os.getpid())],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return True
+            except (FileNotFoundError, OSError):
+                self._process = None
+                return False
+
+    def release(self) -> None:
+        with self._lock:
+            proc = self._process
+            self._process = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+        except OSError:
+            pass
 
 
 @dataclass
@@ -97,13 +159,17 @@ class JobManager:
         *,
         config: WorkerConfig,
         synthesizer: FishDramaSynthesizer,
+        sleep_inhibitor: Any | None = None,
     ) -> None:
         self._config = config
         self._synthesizer = synthesizer
+        self._sleep_inhibitor = sleep_inhibitor if sleep_inhibitor is not None else SleepInhibitor()
         self._lock = threading.Lock()
         self._jobs: dict[str, JobRecord] = {}
         self._finished_order: list[str] = []
         self._active_job_id: str | None = None
+        self._idle_timer: threading.Timer | None = None
+        self._idle_generation: int = 0
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._stop_event = threading.Event()
         self._worker_thread = threading.Thread(
@@ -136,6 +202,8 @@ class JobManager:
             total_paragraphs=len(paragraphs),
         )
         with self._lock:
+            self._idle_generation += 1
+            self._cancel_idle_timer_locked()
             self._jobs[record.job_id] = record
         _log_progress(f"Job {record.job_id} queued ({_job_label(record)})")
         self._queue.put(record.job_id)
@@ -180,10 +248,42 @@ class JobManager:
             return self._active_job_id is not None, self._active_job_id, queued
 
     def shutdown(self, timeout: float = 5.0) -> None:
-        self._stop_event.set()
+        with self._lock:
+            self._stop_event.set()
+            self._idle_generation += 1
+            self._cancel_idle_timer_locked()
+        self._sleep_inhibitor.release()
         self._queue.put(None)
         if self._worker_thread.is_alive():
             self._worker_thread.join(timeout=timeout)
+
+    def _cancel_idle_timer_locked(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
+    def _schedule_idle_unload_locked(self) -> None:
+        timeout = self._config.model_idle_unload_seconds
+        if timeout <= 0 or self._stop_event.is_set():
+            return
+        self._cancel_idle_timer_locked()
+        generation = self._idle_generation
+        timer = threading.Timer(timeout, self._on_idle_timeout, args=(generation,))
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    def _on_idle_timeout(self, expected_generation: int) -> None:
+        with self._lock:
+            if (
+                self._stop_event.is_set()
+                or self._idle_generation != expected_generation
+                or self._active_job_id is not None
+                or any(j.state == "queued" for j in self._jobs.values())
+            ):
+                return
+            self._idle_timer = None
+            self._synthesizer.unload_models()
 
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -196,8 +296,18 @@ class JobManager:
             finally:
                 self._queue.task_done()
 
+    def _finish_idle_check_locked(self) -> bool:
+        is_idle = not any(j.state == "queued" for j in self._jobs.values())
+        if is_idle:
+            self._schedule_idle_unload_locked()
+        return is_idle
+
     def _run_job(self, job_id: str) -> None:
+        started = False
+        should_release_sleep = False
         with self._lock:
+            if self._stop_event.is_set():
+                return
             job = self._jobs.get(job_id)
             if job is None:
                 return
@@ -205,12 +315,23 @@ class JobManager:
                 self._mark_cancelled_locked(job)
                 self._finished_order.append(job_id)
                 self._prune_finished_jobs_locked()
-                return
-            self._active_job_id = job_id
-            job.started_at = _utc_now_iso()
-            job.state = "rendering"
-            job.completed_paragraphs = 0
-            job.progress_detail = f"rendering paragraph 1 of {job.total_paragraphs}"
+                is_idle = self._finish_idle_check_locked()
+                should_release_sleep = is_idle or self._stop_event.is_set()
+            else:
+                self._idle_generation += 1
+                self._cancel_idle_timer_locked()
+                self._active_job_id = job_id
+                job.started_at = _utc_now_iso()
+                job.state = "rendering"
+                job.completed_paragraphs = 0
+                job.progress_detail = f"rendering paragraph 1 of {job.total_paragraphs}"
+                self._sleep_inhibitor.acquire()
+                started = True
+
+        if not started:
+            if should_release_sleep:
+                self._sleep_inhibitor.release()
+            return
 
         _log_progress(f"Job {job.job_id} started ({_job_label(job)})")
 
@@ -309,11 +430,19 @@ class JobManager:
                 job.completed_at = _utc_now_iso()
             _log_progress(f"Job {job.job_id} failed: {exc}")
         finally:
-            self._synthesizer.clear_cache()
-            with self._lock:
-                self._active_job_id = None
-                self._finished_order.append(job_id)
-                self._prune_finished_jobs_locked()
+            try:
+                self._synthesizer.clear_cache()
+            except Exception as exc:
+                _log_progress(f"Job {job_id} cache clear failed: {exc}")
+            finally:
+                with self._lock:
+                    self._active_job_id = None
+                    self._finished_order.append(job_id)
+                    self._prune_finished_jobs_locked()
+                    is_idle = self._finish_idle_check_locked()
+                    should_release_sleep = is_idle or self._stop_event.is_set()
+                if should_release_sleep:
+                    self._sleep_inhibitor.release()
 
     def _prune_finished_jobs_locked(self) -> None:
         max_keep = self._config.max_retained_jobs

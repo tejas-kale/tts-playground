@@ -32,13 +32,15 @@ Create `~/.config/deepwell-tts-worker/config.json` (or set `DEEPWELL_WORKER_CONF
   "seed": null,
   "output_codec": "mp3",
   "audio_bitrate_kbps": 128,
-  "max_retained_jobs": 8
+  "max_retained_jobs": 8,
+  "model_idle_unload_seconds": 180.0,
+  "mlx_cache_limit_mb": 512
 }
 ```
 
 Record or capture `ref_audio_path` at 1.0x tempo (unsped) so Fish Audio Drama 3 imitates natural breathing before `ffmpeg` applies `tempo` post-processing. Both `ref_audio_path` (readable file) and `ref_text` (non-empty transcript) must be configured before `/health` reports `ready: true` and before `/jobs` accepts work.
 
-Completed and failed jobs are retained in memory up to `max_retained_jobs` (default 8) so overnight batches stay bounded while giving Deepwell a window to download finished audio.
+Completed and failed jobs are retained in memory up to `max_retained_jobs` (default 8) so overnight batches stay bounded while giving Deepwell a window to download finished audio. After `model_idle_unload_seconds` (default 180, set `0` to disable) with no active or queued jobs, the worker unloads the cached MLX model and clears the GPU cache, reloading it automatically on the next job. `mlx_cache_limit_mb` (default 512) caps MLX's Metal buffer cache, and on macOS the worker holds a `caffeinate -i` assertion while jobs are running.
 
 The worker only accepts loopback bind addresses (`127.0.0.1`, `localhost`, or `::1`).
 
