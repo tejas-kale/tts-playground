@@ -296,8 +296,18 @@ class JobManager:
             finally:
                 self._queue.task_done()
 
+    def _finish_idle_check_locked(self) -> bool:
+        is_idle = not any(j.state == "queued" for j in self._jobs.values())
+        if is_idle:
+            self._schedule_idle_unload_locked()
+        return is_idle
+
     def _run_job(self, job_id: str) -> None:
+        started = False
+        should_release_sleep = False
         with self._lock:
+            if self._stop_event.is_set():
+                return
             job = self._jobs.get(job_id)
             if job is None:
                 return
@@ -305,10 +315,8 @@ class JobManager:
                 self._mark_cancelled_locked(job)
                 self._finished_order.append(job_id)
                 self._prune_finished_jobs_locked()
-                is_idle = not any(j.state == "queued" for j in self._jobs.values())
-                if is_idle:
-                    self._schedule_idle_unload_locked()
-                should_release_sleep = is_idle
+                is_idle = self._finish_idle_check_locked()
+                should_release_sleep = is_idle or self._stop_event.is_set()
             else:
                 self._idle_generation += 1
                 self._cancel_idle_timer_locked()
@@ -317,15 +325,14 @@ class JobManager:
                 job.state = "rendering"
                 job.completed_paragraphs = 0
                 job.progress_detail = f"rendering paragraph 1 of {job.total_paragraphs}"
-                should_release_sleep = False
+                self._sleep_inhibitor.acquire()
+                started = True
 
-        if should_release_sleep:
-            self._sleep_inhibitor.release()
-            return
-        if self._active_job_id != job_id:
+        if not started:
+            if should_release_sleep:
+                self._sleep_inhibitor.release()
             return
 
-        self._sleep_inhibitor.acquire()
         _log_progress(f"Job {job.job_id} started ({_job_label(job)})")
 
         try:
@@ -428,10 +435,9 @@ class JobManager:
                 self._active_job_id = None
                 self._finished_order.append(job_id)
                 self._prune_finished_jobs_locked()
-                is_idle = not any(j.state == "queued" for j in self._jobs.values())
-                if is_idle:
-                    self._schedule_idle_unload_locked()
-            if is_idle:
+                is_idle = self._finish_idle_check_locked()
+                should_release_sleep = is_idle or self._stop_event.is_set()
+            if should_release_sleep:
                 self._sleep_inhibitor.release()
 
     def _prune_finished_jobs_locked(self) -> None:

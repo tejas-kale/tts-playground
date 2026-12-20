@@ -41,54 +41,38 @@ def default_model_loader(model_id: str) -> Any:
     return loader(model_id)
 
 
-def clear_mlx_cache() -> None:
-    """Clear MLX GPU cache between paragraphs and jobs if mlx.core is loaded."""
+def _mlx_attr(name: str) -> Any:
+    """Return attribute `name` from mlx.core or mlx.core.metal if mlx.core is loaded."""
     mx = sys.modules.get("mlx.core")
     if mx is None:
-        return
-
-    clear_fn = getattr(mx, "clear_cache", None)
-    if callable(clear_fn):
-        clear_fn()
-        return
-
+        return None
+    fn = getattr(mx, name, None)
+    if callable(fn):
+        return fn
     metal = getattr(mx, "metal", None)
-    metal_clear = getattr(metal, "clear_cache", None) if metal is not None else None
-    if callable(metal_clear):
-        metal_clear()
+    metal_fn = getattr(metal, name, None) if metal is not None else None
+    return metal_fn if callable(metal_fn) else None
+
+
+def clear_mlx_cache() -> None:
+    """Clear MLX GPU cache between paragraphs and jobs if mlx.core is loaded."""
+    clear_fn = _mlx_attr("clear_cache")
+    if clear_fn is not None:
+        clear_fn()
 
 
 def set_mlx_cache_limit(limit_bytes: int) -> None:
     """Cap MLX's Metal buffer cache size if mlx.core is loaded."""
-    mx = sys.modules.get("mlx.core")
-    if mx is None:
-        return
-
-    set_limit_fn = getattr(mx, "set_cache_limit", None)
-    if callable(set_limit_fn):
+    set_limit_fn = _mlx_attr("set_cache_limit")
+    if set_limit_fn is not None:
         set_limit_fn(limit_bytes)
-        return
-
-    metal = getattr(mx, "metal", None)
-    metal_set_limit = getattr(metal, "set_cache_limit", None) if metal is not None else None
-    if callable(metal_set_limit):
-        metal_set_limit(limit_bytes)
 
 
 def get_mlx_memory_mb() -> tuple[float, float] | None:
     """Return (active_mb, peak_mb) from mlx.core if available, else None."""
-    mx = sys.modules.get("mlx.core")
-    if mx is None:
-        return None
-
-    metal = getattr(mx, "metal", None)
-    active_fn = getattr(mx, "get_active_memory", None) or (
-        getattr(metal, "get_active_memory", None) if metal is not None else None
-    )
-    peak_fn = getattr(mx, "get_peak_memory", None) or (
-        getattr(metal, "get_peak_memory", None) if metal is not None else None
-    )
-    if not (callable(active_fn) and callable(peak_fn)):
+    active_fn = _mlx_attr("get_active_memory")
+    peak_fn = _mlx_attr("get_peak_memory")
+    if active_fn is None or peak_fn is None:
         return None
 
     return float(active_fn()) / _BYTES_PER_MIB, float(peak_fn()) / _BYTES_PER_MIB
