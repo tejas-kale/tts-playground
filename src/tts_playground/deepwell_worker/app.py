@@ -11,7 +11,6 @@ from urllib.parse import quote
 from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field
 
-from tts_playground.deepwell_worker.annotator import AnnotatorBackend, build_default_annotator
 from tts_playground.deepwell_worker.audio import is_ffmpeg_available, split_paragraphs
 from tts_playground.deepwell_worker.config import WorkerConfig, load_worker_config
 from tts_playground.deepwell_worker.jobs import JobManager, JobRecord
@@ -31,7 +30,7 @@ class SubmitJobRequest(BaseModel):
     item_id: str = Field(min_length=1, description="Stable Deepwell item identifier.")
     paragraphs: list[str] | None = Field(
         default=None,
-        description="Ordered plain-text paragraphs to narrate.",
+        description="Ordered paragraphs (plain or pre-annotated with Fish Drama 3 cues) to narrate.",
     )
     text: str | None = Field(
         default=None,
@@ -46,7 +45,6 @@ class SubmitJobRequest(BaseModel):
 def create_worker_app(
     config: WorkerConfig | None = None,
     *,
-    annotator_backend: AnnotatorBackend | None = None,
     model_loader: Callable[[str], Any] | None = None,
     cache_clear_fn: Callable[[], None] | None = None,
     mlx_available_fn: Callable[[], bool] | None = None,
@@ -57,14 +55,12 @@ def create_worker_app(
     check_mlx = mlx_available_fn or is_mlx_available
     check_ffmpeg = ffmpeg_available_fn or is_ffmpeg_available
 
-    annotator = annotator_backend or build_default_annotator(cfg)
     synthesizer = FishDramaSynthesizer(
         model_loader=model_loader,
         cache_clear_fn=cache_clear_fn,
     )
     manager = JobManager(
         config=cfg,
-        annotator_backend=annotator,
         synthesizer=synthesizer,
     )
 
@@ -102,8 +98,6 @@ def create_worker_app(
             "status": "ok" if ready else "degraded",
             "ready": ready,
             "fish_model_id": cfg.fish_model_id,
-            "annotator_model_id": cfg.annotator_model_id,
-            "prompt_version": cfg.annotator_prompt_version,
             "mlx_audio_available": mlx_ok,
             "ffmpeg_available": ffmpeg_ok,
             "reference_clip": ref_status,
@@ -133,10 +127,8 @@ def create_worker_app(
 
         if req.paragraphs is not None:
             paragraphs = [p for p in req.paragraphs if p and p.strip()]
-            source_text = "\n\n".join(paragraphs)
         elif req.text is not None:
             paragraphs = split_paragraphs(req.text)
-            source_text = req.text
         else:
             raise HTTPException(
                 status_code=422,
@@ -152,7 +144,6 @@ def create_worker_app(
         record = manager.submit(
             item_id=item_id,
             paragraphs=paragraphs,
-            source_text=source_text,
             output_codec=req.output_codec,
         )
         return {
@@ -205,15 +196,5 @@ def create_worker_app(
                 )
             },
         )
-
-    @app.get("/jobs/{job_id}/bundle")
-    def get_annotation_bundle(job_id: str) -> dict[str, Any]:
-        record = _require_job(job_id)
-        if record.state != "completed":
-            raise HTTPException(
-                status_code=409,
-                detail=f"Job '{job_id}' is in state '{record.state}'; bundle is not ready.",
-            )
-        return record.annotation_bundle()
 
     return app
