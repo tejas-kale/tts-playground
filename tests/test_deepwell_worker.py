@@ -100,6 +100,7 @@ class TestDeepwellWorkerHealth(_WorkerTestBase):
         self.assertTrue(body["ready"])
         self.assertEqual(body["status"], "ok")
         self.assertEqual(body["fish_model_id"], "mlx-community/fish-audio-drama-3-4bit")
+        self.assertNotIn("annotator_model_id", body)
         self.assertTrue(body["mlx_audio_available"])
         self.assertTrue(body["ffmpeg_available"])
         self.assertTrue(body["reference_clip"]["configured"])
@@ -135,7 +136,7 @@ class TestDeepwellWorkerHealth(_WorkerTestBase):
 
 
 class TestDeepwellWorkerJobLifecycle(_WorkerTestBase):
-    def test_full_job_lifecycle_mp3_and_m4a_with_exact_bundle_and_unicode_item_id(self) -> None:
+    def test_full_job_lifecycle_mp3_and_m4a_preserves_drama3_tags_and_unicode_item_id(self) -> None:
         generate_calls: list[dict[str, object]] = []
 
         class FakeModel:
@@ -162,14 +163,10 @@ class TestDeepwellWorkerJobLifecycle(_WorkerTestBase):
                 )
                 yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.5)), sample_rate=44100)
 
-        def fake_annotator(paragraph: str, *, model_id: str, strict_retry: bool) -> str:
-            if "?" in paragraph:
-                # Deliberate leading/trailing space to verify exact Gemini response is preserved
-                return " [curious, questioning] Can an AI write this book? "
-            # Include a leftover asterisk to verify synthesis_text strips it while annotated_text stays immutable
-            return "[softly] It was *<emphasis>very</emphasis>* good."
-
-        raw_source_text = "  Can an AI write this book?\n\n\nIt was *very* good.  "
+        pre_annotated_text = (
+            "[curious, questioning] Can an AI write this book?\n\n"
+            "[softly] It was *<emphasis>very</emphasis>* good."
+        )
 
         for codec, expected_media_type, expected_codec_name, item_id in [
             ("mp3", "audio/mpeg", "mp3", "article-mp3"),
@@ -187,7 +184,6 @@ class TestDeepwellWorkerJobLifecycle(_WorkerTestBase):
             )
             app = create_worker_app(
                 cfg,
-                annotator_backend=fake_annotator,
                 model_loader=lambda model_id: FakeModel(),
                 mlx_available_fn=lambda: True,
                 ffmpeg_available_fn=lambda: True,
@@ -197,7 +193,7 @@ class TestDeepwellWorkerJobLifecycle(_WorkerTestBase):
                     "/jobs",
                     json={
                         "item_id": item_id,
-                        "text": raw_source_text,
+                        "text": pre_annotated_text,
                     },
                 )
                 self.assertEqual(submit.status_code, 202)
@@ -209,33 +205,21 @@ class TestDeepwellWorkerJobLifecycle(_WorkerTestBase):
                 self.assertEqual(job["state"], "completed", msg=str(job))
                 self.assertEqual(job["completed_paragraphs"], 2)
                 self.assertEqual(job["total_paragraphs"], 2)
+                self.assertEqual(job["fish_settings"]["tempo"], 1.25)
+                self.assertEqual(job["fish_settings"]["temperature"], 0.7)
+                self.assertEqual(job["fish_settings"]["top_p"], 0.7)
+                self.assertIsNone(job["fish_settings"]["top_k"])
 
-                # Verify exact source text and exact immutable Gemini responses are preserved
-                bundle = job["annotation_bundle"]
-                self.assertEqual(bundle["source_text"], raw_source_text)
+                # Verify Drama 3 received pre-annotated cues, narrator ref, uncapped top_k, and no asterisks
+                self.assertEqual(len(generate_calls), 2)
                 self.assertEqual(
-                    bundle["paragraphs"][0]["annotated_text"],
-                    " [curious, questioning] Can an AI write this book? ",
+                    generate_calls[0]["text"],
+                    "[curious, questioning] Can an AI write this book?",
                 )
                 self.assertEqual(
-                    bundle["paragraphs"][1]["annotated_text"],
-                    "[softly] It was *<emphasis>very</emphasis>* good.",
-                )
-                self.assertEqual(
-                    bundle["paragraphs"][1]["synthesis_text"],
+                    generate_calls[1]["text"],
                     "[softly] It was <emphasis>very</emphasis> good.",
                 )
-                self.assertEqual(bundle["annotator_model"], cfg.annotator_model_id)
-                self.assertEqual(bundle["prompt_version"], cfg.annotator_prompt_version)
-                self.assertEqual(bundle["fish_settings"]["tempo"], 1.25)
-                self.assertEqual(bundle["fish_settings"]["temperature"], 0.7)
-                self.assertEqual(bundle["fish_settings"]["top_p"], 0.7)
-                self.assertIsNone(bundle["fish_settings"]["top_k"])
-                self.assertFalse(bundle["paragraphs"][0]["used_fallback"])
-                self.assertFalse(bundle["paragraphs"][1]["used_fallback"])
-
-                # Verify Drama 3 received narrator reference, uncapped top_k, and no raw asterisks
-                self.assertEqual(len(generate_calls), 2)
                 for call in generate_calls:
                     self.assertNotIn("*", str(call["text"]))
                     self.assertEqual(call["ref_audio"], str(self.ref_clip))
@@ -260,68 +244,6 @@ class TestDeepwellWorkerJobLifecycle(_WorkerTestBase):
                 p0_info = _ffprobe_info(p0_resp.content, f".{codec}")
                 self.assertEqual(p0_info["streams"][0]["codec_name"], expected_codec_name)
 
-    def test_verbatim_guard_retries_once_then_falls_back_including_non_ascii_text(self) -> None:
-        spoken_prompts: list[str] = []
-
-        class FakeModel:
-            sample_rate = 44100
-
-            def generate(self, text: str, **kwargs):
-                spoken_prompts.append(text)
-                yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.25)), sample_rate=44100)
-
-        def flaky_annotator(paragraph: str, *, model_id: str, strict_retry: bool) -> str:
-            if "recovers" in paragraph:
-                if not strict_retry:
-                    return "[warm] First paragraph *fails* once."
-                return "[warm] First paragraph <emphasis>recovers</emphasis> once."
-            if "良い天気" in paragraph:
-                # Replacing a Japanese sentence with a different one must fail verbatim check
-                return "[calm] 明日は雨です。"
-            return "[calm] Second paragraph adds an extra hallucinated word."
-
-        cfg = self._config(sentence_cue_enabled=False)
-        app = create_worker_app(
-            cfg,
-            annotator_backend=flaky_annotator,
-            model_loader=lambda model_id: FakeModel(),
-            mlx_available_fn=lambda: True,
-            ffmpeg_available_fn=lambda: True,
-        )
-        with TestClient(app) as client:
-            submit = client.post(
-                "/jobs",
-                json={
-                    "item_id": "verbatim-test",
-                    "paragraphs": [
-                        "First paragraph *recovers* once.",
-                        "Second paragraph **stays** verbatim.",
-                        "今日は良い天気です。",
-                    ],
-                },
-            )
-            self.assertEqual(submit.status_code, 202)
-            job = _wait_for_job(client, submit.json()["job_id"])
-
-        self.assertEqual(job["state"], "completed")
-        p0, p1, p2 = job["annotation_bundle"]["paragraphs"]
-
-        self.assertFalse(p0["used_fallback"])
-        self.assertEqual(p0["attempts"], 2)
-        self.assertEqual(p0["annotated_text"], "[warm] First paragraph <emphasis>recovers</emphasis> once.")
-
-        self.assertTrue(p1["used_fallback"])
-        self.assertEqual(p1["fallback_reason"], "verbatim_mismatch")
-        self.assertEqual(p1["attempts"], 2)
-        self.assertEqual(p1["annotated_text"], "Second paragraph stays verbatim.")
-        self.assertEqual(spoken_prompts[1], "Second paragraph stays verbatim.")
-
-        self.assertTrue(p2["used_fallback"])
-        self.assertEqual(p2["fallback_reason"], "verbatim_mismatch")
-        self.assertEqual(p2["attempts"], 2)
-        self.assertEqual(p2["annotated_text"], "今日は良い天気です。")
-        self.assertEqual(spoken_prompts[2], "今日は良い天気です。")
-
     def test_tempo_uncompressed_pauses_and_sentence_cues_with_abbreviations_and_tags(self) -> None:
         prompts_seen: list[str] = []
 
@@ -336,9 +258,6 @@ class TestDeepwellWorkerJobLifecycle(_WorkerTestBase):
                 else:
                     yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.5)), sample_rate=44100)
 
-        def passthrough_annotator(paragraph: str, *, model_id: str, strict_retry: bool) -> str:
-            return paragraph
-
         # 1.25x tempo: 3 x (0.5 / 1.25 = 0.4s) speech + 0.2s chunk pause + 0.4s paragraph pause = 1.8s
         cfg_fast = self._config(
             tempo=1.25,
@@ -350,7 +269,6 @@ class TestDeepwellWorkerJobLifecycle(_WorkerTestBase):
         )
         app_fast = create_worker_app(
             cfg_fast,
-            annotator_backend=passthrough_annotator,
             model_loader=lambda model_id: MultiChunkModel(),
             mlx_available_fn=lambda: True,
             ffmpeg_available_fn=lambda: True,
@@ -387,7 +305,6 @@ class TestDeepwellWorkerJobLifecycle(_WorkerTestBase):
         )
         app_normal = create_worker_app(
             cfg_normal,
-            annotator_backend=passthrough_annotator,
             model_loader=lambda model_id: MultiChunkModel(),
             mlx_available_fn=lambda: True,
             ffmpeg_available_fn=lambda: True,
@@ -436,10 +353,9 @@ class TestDeepwellWorkerJobLifecycle(_WorkerTestBase):
                     with active_lock:
                         active_count -= 1
 
-        cfg = self._config(annotation_enabled=False, sentence_cue_enabled=False)
+        cfg = self._config(sentence_cue_enabled=False)
         app = create_worker_app(
             cfg,
-            annotator_backend=lambda p, **kw: p,
             model_loader=lambda model_id: BlockingModel(),
             cache_clear_fn=count_cache_clear,
             mlx_available_fn=lambda: True,
@@ -476,13 +392,11 @@ class TestDeepwellWorkerJobLifecycle(_WorkerTestBase):
                 yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.15)), sample_rate=44100)
 
         cfg = self._config(
-            annotation_enabled=False,
             sentence_cue_enabled=False,
             max_retained_jobs=2,
         )
         app = create_worker_app(
             cfg,
-            annotator_backend=lambda p, **kw: p,
             model_loader=lambda model_id: FastModel(),
             mlx_available_fn=lambda: True,
             ffmpeg_available_fn=lambda: True,
@@ -513,10 +427,9 @@ class TestDeepwellWorkerJobLifecycle(_WorkerTestBase):
                     raise RuntimeError("simulated MLX failure")
                 yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.2)), sample_rate=44100)
 
-        cfg = self._config(annotation_enabled=False, sentence_cue_enabled=False)
+        cfg = self._config(sentence_cue_enabled=False)
         app = create_worker_app(
             cfg,
-            annotator_backend=lambda p, **kw: p,
             model_loader=lambda model_id: FlakyModel(),
             mlx_available_fn=lambda: True,
             ffmpeg_available_fn=lambda: True,
@@ -548,7 +461,6 @@ class TestDeepwellWorkerConfig(unittest.TestCase):
                         "tempo": 1.15,
                         "output_codec": "m4a",
                         "audio_bitrate_kbps": 160,
-                        "annotator_model_id": "gemini-2.5-flash-lite",
                         "max_retained_jobs": 4,
                     }
                 ),
@@ -560,7 +472,6 @@ class TestDeepwellWorkerConfig(unittest.TestCase):
             self.assertEqual(loaded.tempo, 1.15)
             self.assertEqual(loaded.output_codec, "m4a")
             self.assertEqual(loaded.audio_bitrate_kbps, 160)
-            self.assertEqual(loaded.annotator_model_id, "gemini-2.5-flash-lite")
             self.assertEqual(loaded.max_retained_jobs, 4)
 
         with self.assertRaises(ValueError):

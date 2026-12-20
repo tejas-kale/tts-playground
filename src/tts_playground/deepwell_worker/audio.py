@@ -20,6 +20,23 @@ _ABBREVIATIONS: frozenset[str] = frozenset(
 _TRAILING_QUOTE_CHARS = "\"'”’)]»*_"
 _LEADING_QUOTE_CHARS = "\"'“‘(["
 _XML_TAG_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9_-]*(?:\s+[^>]*)?>")
+_BOLD_ITALIC_STAR_RE = re.compile(r"\*\*\*([^*]+?)\*\*\*")
+_BOLD_STAR_RE = re.compile(r"\*\*([^*]+?)\*\*")
+_ITALIC_STAR_RE = re.compile(r"(?<!\*)\*([^*\n]+?)\*(?!\*)")
+_BOLD_UNDER_RE = re.compile(r"(?<!\w)__([^_\n]+?)__(?!\w)")
+_ITALIC_UNDER_RE = re.compile(r"(?<!\w)_([^_\n]+?)_(?!\w)")
+
+
+def strip_markdown_emphasis(text: str) -> str:
+    """Remove raw Markdown emphasis markers (*, **, ***, _, __) while preserving Drama 3 tags."""
+    out = text
+    out = _BOLD_ITALIC_STAR_RE.sub(r"\1", out)
+    out = _BOLD_STAR_RE.sub(r"\1", out)
+    out = _ITALIC_STAR_RE.sub(r"\1", out)
+    out = _BOLD_UNDER_RE.sub(r"\1", out)
+    out = _ITALIC_UNDER_RE.sub(r"\1", out)
+    out = out.replace("*", "")
+    return re.sub(r"[ \t]{2,}", " ", out).strip()
 
 
 def is_ffmpeg_available() -> bool:

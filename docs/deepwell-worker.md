@@ -2,12 +2,13 @@
 
 This worker runs locally on Apple Silicon as a standalone FastAPI service on loopback (`127.0.0.1`). It is isolated from the interactive TTS Playground routes so model experiments in the playground do not affect Deepwell narration.
 
+Deepwell owns any text annotation (such as inserting Fish Audio Drama 3 inline cues with Gemini or another model) and submits ready-to-speak paragraphs or text to this worker. The worker requires no API keys and only runs local MLX synthesis, ffmpeg post-processing, and MP3/M4A encoding.
+
 ## Prerequisites
 
 1. Python 3.12+ with `tts-playground` dependencies installed (`uv sync`).
 2. `mlx-audio` installed in the same virtual environment on Apple Silicon (`uv pip install 'mlx-audio>=0.6.2'`).
 3. `ffmpeg` and `ffprobe` on `PATH` (for example `brew install ffmpeg`).
-4. A Gemini API key in `GEMINI_API_KEY` or in the worker config file.
 
 ## Configuration
 
@@ -31,17 +32,13 @@ Create `~/.config/deepwell-tts-worker/config.json` (or set `DEEPWELL_WORKER_CONF
   "seed": null,
   "output_codec": "mp3",
   "audio_bitrate_kbps": 128,
-  "annotator_model_id": "gemini-2.5-flash",
-  "annotator_prompt_version": "drama3-v1",
-  "gemini_api_key": null,
-  "annotation_enabled": true,
   "max_retained_jobs": 8
 }
 ```
 
 Record or capture `ref_audio_path` at 1.0x tempo (unsped) so Fish Audio Drama 3 imitates natural breathing before `ffmpeg` applies `tempo` post-processing. Both `ref_audio_path` (readable file) and `ref_text` (non-empty transcript) must be configured before `/health` reports `ready: true` and before `/jobs` accepts work.
 
-Completed and failed jobs are retained in memory up to `max_retained_jobs` (default 8) so overnight batches stay bounded while giving Deepwell a window to download finished audio and annotation bundles.
+Completed and failed jobs are retained in memory up to `max_retained_jobs` (default 8) so overnight batches stay bounded while giving Deepwell a window to download finished audio.
 
 The worker only accepts loopback bind addresses (`127.0.0.1`, `localhost`, or `::1`).
 
@@ -82,9 +79,8 @@ launchctl bootout gui/$(id -u)/com.tejaskale.deepwell-tts-worker
 
 ## HTTP endpoints
 
-- `GET /health`: readiness, model IDs, `mlx-audio` and `ffmpeg` availability, reference clip status, and active job state.
+- `GET /health`: readiness, active Fish model ID, `mlx-audio` and `ffmpeg` availability, reference clip status, and active job state.
 - `POST /jobs`: submit `{"item_id": "...", "text": "..."}` or `{"item_id": "...", "paragraphs": [...]}` (optional `"output_codec": "mp3" | "m4a"`). Returns `202` with `job_id`.
-- `GET /jobs/{job_id}`: job state (`queued`, `annotating`, `rendering`, `encoding`, `completed`, `failed`), paragraph progress, and when completed, audio URLs and the annotation bundle (`source_text`, `annotated_text`, `annotator_model`, `prompt_version`, `fish_settings`).
+- `GET /jobs/{job_id}`: job state (`queued`, `rendering`, `encoding`, `completed`, `failed`), paragraph progress, and when completed, audio URLs and the `fish_settings` snapshot.
 - `GET /jobs/{job_id}/audio`: download the stitched compressed MP3 or M4A file.
 - `GET /jobs/{job_id}/audio/{paragraph_index}`: download one paragraph's compressed audio file.
-- `GET /jobs/{job_id}/bundle`: download the annotation bundle JSON.

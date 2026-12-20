@@ -9,8 +9,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 DEFAULT_FISH_MODEL_ID = "mlx-community/fish-audio-drama-3-4bit"
-DEFAULT_ANNOTATOR_MODEL_ID = "gemini-2.5-flash"
-DEFAULT_PROMPT_VERSION = "drama3-v1"
 DEFAULT_CONFIG_PATH = Path("~/.config/deepwell-tts-worker/config.json").expanduser()
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -39,10 +37,6 @@ class WorkerConfig:
     seed: int | None = None
     output_codec: Literal["mp3", "m4a"] = "mp3"
     audio_bitrate_kbps: int = 128
-    annotator_model_id: str = DEFAULT_ANNOTATOR_MODEL_ID
-    annotator_prompt_version: str = DEFAULT_PROMPT_VERSION
-    gemini_api_key: str | None = None
-    annotation_enabled: bool = True
     max_retained_jobs: int = 8
 
     def __post_init__(self) -> None:
@@ -83,13 +77,8 @@ class WorkerConfig:
             "path": str(ref_path) if ref_path is not None else None,
         }
 
-    def resolved_gemini_api_key(self) -> str:
-        if self.gemini_api_key and self.gemini_api_key.strip():
-            return self.gemini_api_key.strip()
-        return (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
-
     def fish_settings_snapshot(self) -> dict[str, Any]:
-        """Non-secret snapshot of synthesis and post-processing settings for golden-set metadata."""
+        """Snapshot of synthesis and post-processing settings used for a job."""
         return {
             "fish_model_id": self.fish_model_id,
             "ref_audio_path": str(self.resolved_ref_audio_path()) if self.resolved_ref_audio_path() else None,
