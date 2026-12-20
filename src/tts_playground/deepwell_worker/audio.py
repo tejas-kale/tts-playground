@@ -19,6 +19,7 @@ _ABBREVIATIONS: frozenset[str] = frozenset(
 )
 _TRAILING_QUOTE_CHARS = "\"'”’)]»*_"
 _LEADING_QUOTE_CHARS = "\"'“‘(["
+_XML_TAG_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9_-]*(?:\s+[^>]*)?>")
 
 
 def is_ffmpeg_available() -> bool:
@@ -33,13 +34,17 @@ def split_paragraphs(text: str) -> list[str]:
     return [p.strip() for p in re.split(r"\n\s*\n+", cleaned) if p.strip()]
 
 
+def _strip_xml_tags(token: str) -> str:
+    return _XML_TAG_RE.sub("", token)
+
+
 def _ends_sentence(token: str) -> bool:
-    stripped = token.rstrip(_TRAILING_QUOTE_CHARS)
+    stripped = _strip_xml_tags(token).rstrip(_TRAILING_QUOTE_CHARS)
     return bool(stripped) and stripped[-1] in ".!?"
 
 
 def _is_abbreviation(token: str) -> bool:
-    cleaned = token.lstrip(_LEADING_QUOTE_CHARS).rstrip(_TRAILING_QUOTE_CHARS)
+    cleaned = _strip_xml_tags(token).lstrip(_LEADING_QUOTE_CHARS).rstrip(_TRAILING_QUOTE_CHARS)
     if cleaned.lower() in _ABBREVIATIONS:
         return True
     return len(cleaned) == 2 and cleaned[0].isupper() and cleaned[1] == "."

@@ -43,6 +43,7 @@ class WorkerConfig:
     annotator_prompt_version: str = DEFAULT_PROMPT_VERSION
     gemini_api_key: str | None = None
     annotation_enabled: bool = True
+    max_retained_jobs: int = 8
 
     def __post_init__(self) -> None:
         if self.host not in LOOPBACK_HOSTS:
@@ -61,11 +62,26 @@ class WorkerConfig:
             raise ValueError(f"output_codec must be 'mp3' or 'm4a', got {self.output_codec!r}.")
         if self.audio_bitrate_kbps <= 0:
             raise ValueError(f"audio_bitrate_kbps must be positive, got {self.audio_bitrate_kbps}.")
+        if self.max_retained_jobs < 1:
+            raise ValueError(f"max_retained_jobs must be >= 1, got {self.max_retained_jobs}.")
 
     def resolved_ref_audio_path(self) -> Path | None:
         if not self.ref_audio_path or not self.ref_audio_path.strip():
             return None
         return Path(self.ref_audio_path).expanduser()
+
+    def reference_clip_status(self) -> dict[str, Any]:
+        ref_path = self.resolved_ref_audio_path()
+        audio_configured = ref_path is not None
+        audio_available = bool(ref_path is not None and ref_path.is_file())
+        transcript_configured = bool(self.ref_text and self.ref_text.strip())
+        return {
+            "configured": audio_configured,
+            "available": audio_available,
+            "transcript_configured": transcript_configured,
+            "ready": audio_available and transcript_configured,
+            "path": str(ref_path) if ref_path is not None else None,
+        }
 
     def resolved_gemini_api_key(self) -> str:
         if self.gemini_api_key and self.gemini_api_key.strip():

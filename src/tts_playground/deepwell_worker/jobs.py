@@ -105,6 +105,7 @@ class JobManager:
         self._synthesizer = synthesizer
         self._lock = threading.Lock()
         self._jobs: dict[str, JobRecord] = {}
+        self._finished_order: list[str] = []
         self._active_job_id: str | None = None
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._stop_event = threading.Event()
@@ -203,7 +204,7 @@ class JobManager:
             for idx, ann in enumerate(annotations):
                 with self._lock:
                     job.progress_detail = f"rendering paragraph {idx + 1} of {job.total_paragraphs}"
-                chunks = self._synthesizer.synthesize_paragraph(ann.annotated_text, self._config)
+                chunks = self._synthesizer.synthesize_paragraph(ann.synthesis_text, self._config)
                 paragraph_chunk_wavs.append(chunks)
                 with self._lock:
                     job.completed_paragraphs = idx + 1
@@ -254,3 +255,12 @@ class JobManager:
             self._synthesizer.clear_cache()
             with self._lock:
                 self._active_job_id = None
+                self._finished_order.append(job_id)
+                self._prune_finished_jobs_locked()
+
+    def _prune_finished_jobs_locked(self) -> None:
+        max_keep = self._config.max_retained_jobs
+        while len(self._finished_order) > max_keep:
+            oldest_id = self._finished_order.pop(0)
+            if oldest_id != self._active_job_id:
+                self._jobs.pop(oldest_id, None)

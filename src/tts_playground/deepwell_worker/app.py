@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any, Literal
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field
@@ -12,8 +14,17 @@ from pydantic import BaseModel, Field
 from tts_playground.deepwell_worker.annotator import AnnotatorBackend, build_default_annotator
 from tts_playground.deepwell_worker.audio import is_ffmpeg_available, split_paragraphs
 from tts_playground.deepwell_worker.config import WorkerConfig, load_worker_config
-from tts_playground.deepwell_worker.jobs import JobManager
+from tts_playground.deepwell_worker.jobs import JobManager, JobRecord
 from tts_playground.deepwell_worker.synthesizer import FishDramaSynthesizer, is_mlx_available
+
+_ASCII_FILENAME_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _content_disposition(stem: str, ext: str) -> str:
+    """Build an ASCII-safe RFC 5987 Content-Disposition header for any Unicode item_id."""
+    ascii_stem = _ASCII_FILENAME_SAFE_RE.sub("_", stem).strip("._") or "audio"
+    utf8_filename = quote(f"{stem}.{ext}", safe="")
+    return f'attachment; filename="{ascii_stem}.{ext}"; filename*=UTF-8\'\'{utf8_filename}'
 
 
 class SubmitJobRequest(BaseModel):
@@ -57,6 +68,12 @@ def create_worker_app(
         synthesizer=synthesizer,
     )
 
+    def _require_job(job_id: str) -> JobRecord:
+        record = manager.get(job_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return record
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
@@ -77,10 +94,8 @@ def create_worker_app(
     def health() -> dict[str, Any]:
         mlx_ok = bool(check_mlx())
         ffmpeg_ok = bool(check_ffmpeg())
-        ref_path = cfg.resolved_ref_audio_path()
-        ref_configured = ref_path is not None
-        ref_available = bool(ref_path is not None and ref_path.is_file())
-        ready = mlx_ok and ffmpeg_ok and (not ref_configured or ref_available)
+        ref_status = cfg.reference_clip_status()
+        ready = mlx_ok and ffmpeg_ok and bool(ref_status["ready"])
         job_running, active_job_id, queued_jobs = manager.status_snapshot()
 
         return {
@@ -91,14 +106,11 @@ def create_worker_app(
             "prompt_version": cfg.annotator_prompt_version,
             "mlx_audio_available": mlx_ok,
             "ffmpeg_available": ffmpeg_ok,
-            "reference_clip": {
-                "configured": ref_configured,
-                "available": ref_available,
-                "path": str(ref_path) if ref_path is not None else None,
-            },
+            "reference_clip": ref_status,
             "job_running": job_running,
             "active_job_id": active_job_id,
             "queued_jobs": queued_jobs,
+            "max_retained_jobs": cfg.max_retained_jobs,
         }
 
     @app.post("/jobs", status_code=202)
@@ -107,12 +119,24 @@ def create_worker_app(
         if not item_id:
             raise HTTPException(status_code=422, detail="item_id must not be blank.")
 
+        ref_status = cfg.reference_clip_status()
+        if not ref_status["ready"]:
+            missing: list[str] = []
+            if not ref_status["available"]:
+                missing.append("readable ref_audio_path")
+            if not ref_status["transcript_configured"]:
+                missing.append("non-empty ref_text")
+            raise HTTPException(
+                status_code=503,
+                detail=f"Worker narrator reference is not ready: missing {' and '.join(missing)}.",
+            )
+
         if req.paragraphs is not None:
-            paragraphs = [p.strip() for p in req.paragraphs if p and p.strip()]
+            paragraphs = [p for p in req.paragraphs if p and p.strip()]
             source_text = "\n\n".join(paragraphs)
         elif req.text is not None:
             paragraphs = split_paragraphs(req.text)
-            source_text = "\n\n".join(paragraphs)
+            source_text = req.text
         else:
             raise HTTPException(
                 status_code=422,
@@ -141,36 +165,26 @@ def create_worker_app(
 
     @app.get("/jobs/{job_id}")
     def get_job(job_id: str) -> dict[str, Any]:
-        record = manager.get(job_id)
-        if record is None:
-            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
-        return record.to_status_dict()
+        return _require_job(job_id).to_status_dict()
 
     @app.get("/jobs/{job_id}/audio")
     def download_stitched_audio(job_id: str) -> Response:
-        record = manager.get(job_id)
-        if record is None:
-            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        record = _require_job(job_id)
         if record.state != "completed" or record.stitched_audio is None:
             raise HTTPException(
                 status_code=409,
                 detail=f"Job '{job_id}' is in state '{record.state}'; audio is not ready.",
             )
+        ext = record.audio_ext or record.output_codec
         return Response(
             content=record.stitched_audio,
             media_type=record.audio_media_type or "application/octet-stream",
-            headers={
-                "Content-Disposition": (
-                    f'attachment; filename="{record.item_id}.{record.audio_ext or record.output_codec}"'
-                )
-            },
+            headers={"Content-Disposition": _content_disposition(record.item_id, ext)},
         )
 
     @app.get("/jobs/{job_id}/audio/{paragraph_index}")
     def download_paragraph_audio(job_id: str, paragraph_index: int) -> Response:
-        record = manager.get(job_id)
-        if record is None:
-            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        record = _require_job(job_id)
         if record.state != "completed":
             raise HTTPException(
                 status_code=409,
@@ -181,21 +195,20 @@ def create_worker_app(
                 status_code=404,
                 detail=f"Paragraph index {paragraph_index} out of range.",
             )
+        ext = record.audio_ext or record.output_codec
         return Response(
             content=record.paragraph_audios[paragraph_index],
             media_type=record.audio_media_type or "application/octet-stream",
             headers={
-                "Content-Disposition": (
-                    f'attachment; filename="{record.item_id}-p{paragraph_index}.{record.audio_ext or record.output_codec}"'
+                "Content-Disposition": _content_disposition(
+                    f"{record.item_id}-p{paragraph_index}", ext
                 )
             },
         )
 
     @app.get("/jobs/{job_id}/bundle")
     def get_annotation_bundle(job_id: str) -> dict[str, Any]:
-        record = manager.get(job_id)
-        if record is None:
-            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        record = _require_job(job_id)
         if record.state != "completed":
             raise HTTPException(
                 status_code=409,

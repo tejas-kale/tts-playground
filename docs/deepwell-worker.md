@@ -34,11 +34,14 @@ Create `~/.config/deepwell-tts-worker/config.json` (or set `DEEPWELL_WORKER_CONF
   "annotator_model_id": "gemini-2.5-flash",
   "annotator_prompt_version": "drama3-v1",
   "gemini_api_key": null,
-  "annotation_enabled": true
+  "annotation_enabled": true,
+  "max_retained_jobs": 8
 }
 ```
 
-Record or capture `ref_audio_path` at 1.0x tempo (unsped) so Fish Audio Drama 3 imitates natural breathing before `ffmpeg` applies `tempo` post-processing.
+Record or capture `ref_audio_path` at 1.0x tempo (unsped) so Fish Audio Drama 3 imitates natural breathing before `ffmpeg` applies `tempo` post-processing. Both `ref_audio_path` (readable file) and `ref_text` (non-empty transcript) must be configured before `/health` reports `ready: true` and before `/jobs` accepts work.
+
+Completed and failed jobs are retained in memory up to `max_retained_jobs` (default 8) so overnight batches stay bounded while giving Deepwell a window to download finished audio and annotation bundles.
 
 The worker only accepts loopback bind addresses (`127.0.0.1`, `localhost`, or `::1`).
 

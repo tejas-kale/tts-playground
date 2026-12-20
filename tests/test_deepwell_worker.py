@@ -50,8 +50,6 @@ def _ffprobe_info(audio_bytes: bytes, suffix: str) -> dict[str, object]:
             text=True,
             check=True,
         )
-    import json
-
     return json.loads(proc.stdout)
 
 
@@ -67,23 +65,35 @@ def _wait_for_job(client: TestClient, job_id: str, timeout: float = 10.0) -> dic
     raise AssertionError(f"Job {job_id} did not finish within {timeout}s")
 
 
-class TestDeepwellWorkerHealth(unittest.TestCase):
-    def test_health_reports_availability_models_and_reference_clip_status(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            ref_clip = Path(tmp) / "narrator_ref.wav"
-            ref_clip.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
+class _WorkerTestBase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ref_clip = Path(self._tmp.name) / "narrator_ref.wav"
+        self.ref_clip.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
+        self.ref_text = "Every great system starts small."
 
-            cfg = WorkerConfig(
-                ref_audio_path=str(ref_clip),
-                ref_text="Every great system starts small.",
-            )
-            app = create_worker_app(
-                cfg,
-                mlx_available_fn=lambda: True,
-                ffmpeg_available_fn=lambda: True,
-            )
-            with TestClient(app) as client:
-                resp = client.get("/health")
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _config(self, **overrides: object) -> WorkerConfig:
+        base: dict[str, object] = {
+            "ref_audio_path": str(self.ref_clip),
+            "ref_text": self.ref_text,
+        }
+        base.update(overrides)
+        return WorkerConfig(**base)  # type: ignore[arg-type]
+
+
+class TestDeepwellWorkerHealth(_WorkerTestBase):
+    def test_health_reports_ready_when_mlx_ffmpeg_and_reference_pair_are_usable(self) -> None:
+        cfg = self._config()
+        app = create_worker_app(
+            cfg,
+            mlx_available_fn=lambda: True,
+            ffmpeg_available_fn=lambda: True,
+        )
+        with TestClient(app) as client:
+            resp = client.get("/health")
 
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
@@ -94,32 +104,38 @@ class TestDeepwellWorkerHealth(unittest.TestCase):
         self.assertTrue(body["ffmpeg_available"])
         self.assertTrue(body["reference_clip"]["configured"])
         self.assertTrue(body["reference_clip"]["available"])
+        self.assertTrue(body["reference_clip"]["transcript_configured"])
+        self.assertTrue(body["reference_clip"]["ready"])
         self.assertFalse(body["job_running"])
 
-    def test_health_reports_not_ready_when_mlx_or_reference_clip_missing(self) -> None:
-        cfg = WorkerConfig(
-            ref_audio_path="/nonexistent/path/narrator_ref.wav",
-            ref_text="Sample.",
-        )
-        app = create_worker_app(
-            cfg,
-            mlx_available_fn=lambda: False,
-            ffmpeg_available_fn=lambda: True,
-        )
-        with TestClient(app) as client:
-            resp = client.get("/health")
+    def test_health_and_job_submission_require_both_reference_clip_and_transcript(self) -> None:
+        cases = [
+            ("neither configured", WorkerConfig(ref_audio_path=None, ref_text=None)),
+            ("missing clip file", WorkerConfig(ref_audio_path="/nonexistent/ref.wav", ref_text="Sample.")),
+            ("missing transcript", WorkerConfig(ref_audio_path=str(self.ref_clip), ref_text="   ")),
+        ]
+        for label, cfg in cases:
+            with self.subTest(label=label):
+                app = create_worker_app(
+                    cfg,
+                    mlx_available_fn=lambda: True,
+                    ffmpeg_available_fn=lambda: True,
+                )
+                with TestClient(app) as client:
+                    health = client.get("/health").json()
+                    self.assertFalse(health["ready"])
+                    self.assertEqual(health["status"], "degraded")
+                    self.assertFalse(health["reference_clip"]["ready"])
 
-        self.assertEqual(resp.status_code, 200)
-        body = resp.json()
-        self.assertFalse(body["ready"])
-        self.assertEqual(body["status"], "degraded")
-        self.assertFalse(body["mlx_audio_available"])
-        self.assertTrue(body["reference_clip"]["configured"])
-        self.assertFalse(body["reference_clip"]["available"])
+                    submit = client.post(
+                        "/jobs",
+                        json={"item_id": "blocked-job", "text": "Hello world."},
+                    )
+                    self.assertEqual(submit.status_code, 503)
 
 
-class TestDeepwellWorkerJobLifecycle(unittest.TestCase):
-    def test_full_job_lifecycle_mp3_and_m4a_with_annotation_bundle(self) -> None:
+class TestDeepwellWorkerJobLifecycle(_WorkerTestBase):
+    def test_full_job_lifecycle_mp3_and_m4a_with_exact_bundle_and_unicode_item_id(self) -> None:
         generate_calls: list[dict[str, object]] = []
 
         class FakeModel:
@@ -148,24 +164,26 @@ class TestDeepwellWorkerJobLifecycle(unittest.TestCase):
 
         def fake_annotator(paragraph: str, *, model_id: str, strict_retry: bool) -> str:
             if "?" in paragraph:
-                return "[curious, questioning] Can an AI write this book?"
-            return "[softly] It was <emphasis>very</emphasis> good."
+                # Deliberate leading/trailing space to verify exact Gemini response is preserved
+                return " [curious, questioning] Can an AI write this book? "
+            # Include a leftover asterisk to verify synthesis_text strips it while annotated_text stays immutable
+            return "[softly] It was *<emphasis>very</emphasis>* good."
 
-        for codec, expected_media_type, expected_codec_name in [
-            ("mp3", "audio/mpeg", "mp3"),
-            ("m4a", "audio/mp4", "aac"),
+        raw_source_text = "  Can an AI write this book?\n\n\nIt was *very* good.  "
+
+        for codec, expected_media_type, expected_codec_name, item_id in [
+            ("mp3", "audio/mpeg", "mp3", "article-mp3"),
+            ("m4a", "audio/mp4", "aac", "東京"),
         ]:
             generate_calls.clear()
-            cfg = WorkerConfig(
-                output_codec=codec,  # type: ignore[arg-type]
+            cfg = self._config(
+                output_codec=codec,
                 tempo=1.25,
                 chunk_pause_ms=200,
                 paragraph_pause_ms=400,
                 temperature=0.7,
                 top_p=0.7,
                 top_k=None,
-                ref_audio_path=None,
-                ref_text=None,
             )
             app = create_worker_app(
                 cfg,
@@ -178,13 +196,13 @@ class TestDeepwellWorkerJobLifecycle(unittest.TestCase):
                 submit = client.post(
                     "/jobs",
                     json={
-                        "item_id": f"article-{codec}",
-                        "text": "Can an AI write this book?\n\nIt was *very* good.",
+                        "item_id": item_id,
+                        "text": raw_source_text,
                     },
                 )
                 self.assertEqual(submit.status_code, 202)
                 submitted = submit.json()
-                self.assertEqual(submitted["item_id"], f"article-{codec}")
+                self.assertEqual(submitted["item_id"], item_id)
                 self.assertEqual(submitted["total_paragraphs"], 2)
 
                 job = _wait_for_job(client, submitted["job_id"])
@@ -192,15 +210,20 @@ class TestDeepwellWorkerJobLifecycle(unittest.TestCase):
                 self.assertEqual(job["completed_paragraphs"], 2)
                 self.assertEqual(job["total_paragraphs"], 2)
 
-                # Verify annotation bundle for golden dataset
+                # Verify exact source text and exact immutable Gemini responses are preserved
                 bundle = job["annotation_bundle"]
+                self.assertEqual(bundle["source_text"], raw_source_text)
                 self.assertEqual(
-                    bundle["source_text"],
-                    "Can an AI write this book?\n\nIt was *very* good.",
+                    bundle["paragraphs"][0]["annotated_text"],
+                    " [curious, questioning] Can an AI write this book? ",
                 )
                 self.assertEqual(
-                    bundle["annotated_text"],
-                    "[curious, questioning] Can an AI write this book?\n\n[softly] It was <emphasis>very</emphasis> good.",
+                    bundle["paragraphs"][1]["annotated_text"],
+                    "[softly] It was *<emphasis>very</emphasis>* good.",
+                )
+                self.assertEqual(
+                    bundle["paragraphs"][1]["synthesis_text"],
+                    "[softly] It was <emphasis>very</emphasis> good.",
                 )
                 self.assertEqual(bundle["annotator_model"], cfg.annotator_model_id)
                 self.assertEqual(bundle["prompt_version"], cfg.annotator_prompt_version)
@@ -211,18 +234,21 @@ class TestDeepwellWorkerJobLifecycle(unittest.TestCase):
                 self.assertFalse(bundle["paragraphs"][0]["used_fallback"])
                 self.assertFalse(bundle["paragraphs"][1]["used_fallback"])
 
-                # Verify Drama 3 received uncapped top_k (None) and no raw asterisks
+                # Verify Drama 3 received narrator reference, uncapped top_k, and no raw asterisks
                 self.assertEqual(len(generate_calls), 2)
                 for call in generate_calls:
                     self.assertNotIn("*", str(call["text"]))
+                    self.assertEqual(call["ref_audio"], str(self.ref_clip))
+                    self.assertEqual(call["ref_text"], self.ref_text)
                     self.assertIsNone(call["top_k"])
                     self.assertEqual(call["temperature"], 0.7)
                     self.assertEqual(call["top_p"], 0.7)
 
-                # Verify stitched audio download and container validity via ffprobe
+                # Verify stitched audio download (including Unicode item_id) and container validity
                 audio_resp = client.get(job["audio"]["download_url"])
                 self.assertEqual(audio_resp.status_code, 200)
                 self.assertEqual(audio_resp.headers["content-type"], expected_media_type)
+                self.assertIn("filename*=UTF-8''", audio_resp.headers["content-disposition"])
                 info = _ffprobe_info(audio_resp.content, f".{codec}")
                 self.assertEqual(info["streams"][0]["codec_name"], expected_codec_name)
 
@@ -234,8 +260,7 @@ class TestDeepwellWorkerJobLifecycle(unittest.TestCase):
                 p0_info = _ffprobe_info(p0_resp.content, f".{codec}")
                 self.assertEqual(p0_info["streams"][0]["codec_name"], expected_codec_name)
 
-    def test_verbatim_guard_retries_once_then_falls_back_cleanly(self) -> None:
-        annotator_calls: list[tuple[str, bool]] = []
+    def test_verbatim_guard_retries_once_then_falls_back_including_non_ascii_text(self) -> None:
         spoken_prompts: list[str] = []
 
         class FakeModel:
@@ -246,17 +271,16 @@ class TestDeepwellWorkerJobLifecycle(unittest.TestCase):
                 yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.25)), sample_rate=44100)
 
         def flaky_annotator(paragraph: str, *, model_id: str, strict_retry: bool) -> str:
-            annotator_calls.append((paragraph, strict_retry))
             if "recovers" in paragraph:
                 if not strict_retry:
-                    # Mutated word on first try -> triggers retry
                     return "[warm] First paragraph *fails* once."
-                # Exact verbatim words on strict retry -> accepted
                 return "[warm] First paragraph <emphasis>recovers</emphasis> once."
-            # Always hallucinates a word on paragraph 2 -> falls back to clean unannotated text
+            if "良い天気" in paragraph:
+                # Replacing a Japanese sentence with a different one must fail verbatim check
+                return "[calm] 明日は雨です。"
             return "[calm] Second paragraph adds an extra hallucinated word."
 
-        cfg = WorkerConfig(sentence_cue_enabled=False)
+        cfg = self._config(sentence_cue_enabled=False)
         app = create_worker_app(
             cfg,
             annotator_backend=flaky_annotator,
@@ -272,6 +296,7 @@ class TestDeepwellWorkerJobLifecycle(unittest.TestCase):
                     "paragraphs": [
                         "First paragraph *recovers* once.",
                         "Second paragraph **stays** verbatim.",
+                        "今日は良い天気です。",
                     ],
                 },
             )
@@ -279,8 +304,7 @@ class TestDeepwellWorkerJobLifecycle(unittest.TestCase):
             job = _wait_for_job(client, submit.json()["job_id"])
 
         self.assertEqual(job["state"], "completed")
-        bundle = job["annotation_bundle"]
-        p0, p1 = bundle["paragraphs"]
+        p0, p1, p2 = job["annotation_bundle"]["paragraphs"]
 
         self.assertFalse(p0["used_fallback"])
         self.assertEqual(p0["attempts"], 2)
@@ -292,7 +316,13 @@ class TestDeepwellWorkerJobLifecycle(unittest.TestCase):
         self.assertEqual(p1["annotated_text"], "Second paragraph stays verbatim.")
         self.assertEqual(spoken_prompts[1], "Second paragraph stays verbatim.")
 
-    def test_tempo_uncompressed_pauses_and_abbreviation_safe_sentence_cues(self) -> None:
+        self.assertTrue(p2["used_fallback"])
+        self.assertEqual(p2["fallback_reason"], "verbatim_mismatch")
+        self.assertEqual(p2["attempts"], 2)
+        self.assertEqual(p2["annotated_text"], "今日は良い天気です。")
+        self.assertEqual(spoken_prompts[2], "今日は良い天気です。")
+
+    def test_tempo_uncompressed_pauses_and_sentence_cues_with_abbreviations_and_tags(self) -> None:
         prompts_seen: list[str] = []
 
         class MultiChunkModel:
@@ -301,18 +331,16 @@ class TestDeepwellWorkerJobLifecycle(unittest.TestCase):
             def generate(self, text: str, **kwargs):
                 prompts_seen.append(text)
                 if len(prompts_seen) % 2 == 1:
-                    # Paragraph 1 yields two 0.5s chunks (so 1 chunk pause between them)
                     yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.5)), sample_rate=44100)
                     yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.5)), sample_rate=44100)
                 else:
-                    # Paragraph 2 yields one 0.5s chunk
                     yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.5)), sample_rate=44100)
 
         def passthrough_annotator(paragraph: str, *, model_id: str, strict_retry: bool) -> str:
             return paragraph
 
         # 1.25x tempo: 3 x (0.5 / 1.25 = 0.4s) speech + 0.2s chunk pause + 0.4s paragraph pause = 1.8s
-        cfg_fast = WorkerConfig(
+        cfg_fast = self._config(
             tempo=1.25,
             chunk_pause_ms=200,
             paragraph_pause_ms=400,
@@ -333,7 +361,7 @@ class TestDeepwellWorkerJobLifecycle(unittest.TestCase):
                 json={
                     "item_id": "pacing-fast",
                     "paragraphs": [
-                        "Dr. Smith tested e.g. Python. It worked well.",
+                        "Dr. Smith tested e.g. Python. That was <emphasis>excellent.</emphasis> Then we left.",
                         "Next paragraph here.",
                     ],
                 },
@@ -344,13 +372,13 @@ class TestDeepwellWorkerJobLifecycle(unittest.TestCase):
         self.assertEqual(job_fast["state"], "completed")
         self.assertEqual(
             prompts_seen[0],
-            "Dr. Smith tested e.g. Python. [pause] It worked well.",
+            "Dr. Smith tested e.g. Python. [pause] That was <emphasis>excellent.</emphasis> [pause] Then we left.",
         )
         fast_dur = float(_ffprobe_info(audio_fast, ".mp3")["format"]["duration"])
         self.assertAlmostEqual(fast_dur, 1.8, delta=0.12)
 
         # 1.0x tempo: 3 x 0.5s speech + 0.2s chunk pause + 0.4s paragraph pause = 2.1s
-        cfg_normal = WorkerConfig(
+        cfg_normal = self._config(
             tempo=1.0,
             chunk_pause_ms=200,
             paragraph_pause_ms=400,
@@ -408,7 +436,7 @@ class TestDeepwellWorkerJobLifecycle(unittest.TestCase):
                     with active_lock:
                         active_count -= 1
 
-        cfg = WorkerConfig(annotation_enabled=False, sentence_cue_enabled=False)
+        cfg = self._config(annotation_enabled=False, sentence_cue_enabled=False)
         app = create_worker_app(
             cfg,
             annotator_backend=lambda p, **kw: p,
@@ -425,7 +453,6 @@ class TestDeepwellWorkerJobLifecycle(unittest.TestCase):
             r2 = client.post("/jobs", json={"item_id": "job-2", "paragraphs": ["Job two text."]})
             self.assertEqual(r2.status_code, 202)
 
-            # While job 1 is blocked inside MLX generate, health reports busy and job 2 stays queued
             health = client.get("/health").json()
             self.assertTrue(health["job_running"])
             self.assertEqual(health["active_job_id"], r1.json()["job_id"])
@@ -439,8 +466,43 @@ class TestDeepwellWorkerJobLifecycle(unittest.TestCase):
         self.assertEqual(j1["state"], "completed")
         self.assertEqual(j2["state"], "completed")
         self.assertEqual(max_concurrent, 1)
-        # Cleared after each paragraph (2) and after each job (2)
         self.assertGreaterEqual(cache_clears, 4)
+
+    def test_completed_job_retention_is_bounded_and_evicts_oldest(self) -> None:
+        class FastModel:
+            sample_rate = 44100
+
+            def generate(self, text: str, **kwargs):
+                yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.15)), sample_rate=44100)
+
+        cfg = self._config(
+            annotation_enabled=False,
+            sentence_cue_enabled=False,
+            max_retained_jobs=2,
+        )
+        app = create_worker_app(
+            cfg,
+            annotator_backend=lambda p, **kw: p,
+            model_loader=lambda model_id: FastModel(),
+            mlx_available_fn=lambda: True,
+            ffmpeg_available_fn=lambda: True,
+        )
+        with TestClient(app) as client:
+            job_ids: list[str] = []
+            for idx in range(3):
+                resp = client.post(
+                    "/jobs",
+                    json={"item_id": f"batch-{idx}", "paragraphs": [f"Paragraph {idx}."]},
+                )
+                self.assertEqual(resp.status_code, 202)
+                jid = resp.json()["job_id"]
+                job_ids.append(jid)
+                self.assertEqual(_wait_for_job(client, jid)["state"], "completed")
+
+            # Oldest job evicted, newest 2 remain downloadable
+            self.assertEqual(client.get(f"/jobs/{job_ids[0]}").status_code, 404)
+            self.assertEqual(client.get(f"/jobs/{job_ids[1]}/audio").status_code, 200)
+            self.assertEqual(client.get(f"/jobs/{job_ids[2]}/audio").status_code, 200)
 
     def test_failed_job_reports_error_and_worker_recovers_for_next_job(self) -> None:
         class FlakyModel:
@@ -451,7 +513,7 @@ class TestDeepwellWorkerJobLifecycle(unittest.TestCase):
                     raise RuntimeError("simulated MLX failure")
                 yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.2)), sample_rate=44100)
 
-        cfg = WorkerConfig(annotation_enabled=False, sentence_cue_enabled=False)
+        cfg = self._config(annotation_enabled=False, sentence_cue_enabled=False)
         app = create_worker_app(
             cfg,
             annotator_backend=lambda p, **kw: p,
@@ -487,6 +549,7 @@ class TestDeepwellWorkerConfig(unittest.TestCase):
                         "output_codec": "m4a",
                         "audio_bitrate_kbps": 160,
                         "annotator_model_id": "gemini-2.5-flash-lite",
+                        "max_retained_jobs": 4,
                     }
                 ),
                 encoding="utf-8",
@@ -498,6 +561,7 @@ class TestDeepwellWorkerConfig(unittest.TestCase):
             self.assertEqual(loaded.output_codec, "m4a")
             self.assertEqual(loaded.audio_bitrate_kbps, 160)
             self.assertEqual(loaded.annotator_model_id, "gemini-2.5-flash-lite")
+            self.assertEqual(loaded.max_retained_jobs, 4)
 
         with self.assertRaises(ValueError):
             WorkerConfig(host="0.0.0.0")

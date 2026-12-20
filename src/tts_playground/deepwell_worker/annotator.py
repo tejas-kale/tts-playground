@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -15,7 +16,7 @@ _BOLD_STAR_RE = re.compile(r"\*\*([^*]+?)\*\*")
 _ITALIC_STAR_RE = re.compile(r"(?<!\*)\*([^*\n]+?)\*(?!\*)")
 _BOLD_UNDER_RE = re.compile(r"(?<!\w)__([^_\n]+?)__(?!\w)")
 _ITALIC_UNDER_RE = re.compile(r"(?<!\w)_([^_\n]+?)_(?!\w)")
-_WORD_RE = re.compile(r"[0-9a-zA-Z]+(?:['’\-][0-9a-zA-Z]+)*", re.UNICODE)
+_WORD_RE = re.compile(r"[^\W_]+(?:['\-][^\W_]+)*", re.UNICODE)
 
 _SYSTEM_INSTRUCTIONS = """\
 You are an audiobook narration director preparing plain article or book prose for \
@@ -56,6 +57,7 @@ class ParagraphAnnotation:
     source_text: str
     clean_text: str
     annotated_text: str
+    synthesis_text: str
     used_fallback: bool
     fallback_reason: str | None
     attempts: int
@@ -65,6 +67,7 @@ class ParagraphAnnotation:
             "index": self.index,
             "source_text": self.source_text,
             "annotated_text": self.annotated_text,
+            "synthesis_text": self.synthesis_text,
             "used_fallback": self.used_fallback,
             "fallback_reason": self.fallback_reason,
             "attempts": self.attempts,
@@ -92,9 +95,9 @@ def strip_drama3_annotations(text: str) -> str:
 
 
 def normalise_words(text: str) -> list[str]:
-    """Extract normalised spoken word sequence for strict verbatim comparison."""
-    normalised = text.replace("\u2019", "'").replace("\u2018", "'")
-    return [m.group(0).lower() for m in _WORD_RE.finditer(normalised)]
+    """Extract Unicode-aware normalised spoken word sequence for strict verbatim comparison."""
+    normalised = unicodedata.normalize("NFKC", text).replace("\u2019", "'").replace("\u2018", "'")
+    return [m.group(0).casefold() for m in _WORD_RE.finditer(normalised)]
 
 
 def is_verbatim_match(clean_source: str, candidate_annotated: str) -> bool:
@@ -159,6 +162,7 @@ def annotate_paragraph(
             source_text=paragraph,
             clean_text=clean_source,
             annotated_text=clean_source,
+            synthesis_text=clean_source,
             used_fallback=False,
             fallback_reason=None,
             attempts=0,
@@ -168,19 +172,21 @@ def annotate_paragraph(
     for attempt in (1, 2):
         strict_retry = attempt == 2
         try:
-            candidate = (backend(paragraph, model_id=model_id, strict_retry=strict_retry) or "").strip()
+            raw_candidate = backend(paragraph, model_id=model_id, strict_retry=strict_retry) or ""
         except Exception as exc:
             last_reason = f"annotator_error: {exc}"
             continue
 
-        # Strip any leftover raw Markdown emphasis markers from the candidate while preserving XML tags
-        cleaned_candidate = strip_markdown_emphasis(candidate)
-        if cleaned_candidate and is_verbatim_match(clean_source, cleaned_candidate):
+        # Preserve raw_candidate untouched for golden-set metadata, while cleaning raw
+        # Markdown emphasis markers separately for Fish Drama 3 synthesis.
+        synthesis_candidate = strip_markdown_emphasis(raw_candidate)
+        if synthesis_candidate and is_verbatim_match(clean_source, raw_candidate):
             return ParagraphAnnotation(
                 index=index,
                 source_text=paragraph,
                 clean_text=clean_source,
-                annotated_text=cleaned_candidate,
+                annotated_text=raw_candidate,
+                synthesis_text=synthesis_candidate,
                 used_fallback=False,
                 fallback_reason=None,
                 attempts=attempt,
@@ -192,6 +198,7 @@ def annotate_paragraph(
         source_text=paragraph,
         clean_text=clean_source,
         annotated_text=clean_source,
+        synthesis_text=clean_source,
         used_fallback=True,
         fallback_reason=last_reason,
         attempts=2,
