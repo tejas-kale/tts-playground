@@ -68,6 +68,8 @@ from fasthtml.common import (
     fast_app,
 )
 
+from tts_playground.quote_speakers import Passage, Speaker, identify_speakers
+
 # ---------------------------------------------------------------------------
 # Paths & configuration
 # ---------------------------------------------------------------------------
@@ -101,6 +103,11 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 AUDIO_CACHE: dict[str, bytes] = {}
 IMAGE_GATE_CACHE: dict[str, dict[str, Any]] = {}
 IMAGE_NARRATION_CACHE: dict[str, str] = {}
+SPEAKER_REPLY_CACHE: dict[str, dict[str, Any]] = {}
+
+# Voice that reads a quote, by the speaker's gender. Any other quote uses the narrator's voice.
+QUOTE_VOICES = {"female": "fish-hifi:helen_taylor", "male": "fish-hifi:phil_benson"}
+DEFAULT_NARRATOR_VOICE = "fish-hifi:phil_benson"
 
 SAMPLE_EXCERPT = """Thanks to Anthropic for showing me inside their lab in San Francisco. I talked with four people:
 
@@ -121,6 +128,38 @@ The team also built an abstraction around vaults and credentials.
 ![](https://substackcdn.com/image/fetch/$s_!65a0!,f_auto,q_auto:good,fl_progressive:steep/https%3A%2F%2Fsubstack-post-media.s3.amazonaws.com%2Fpublic%2Fimages%2F7f0fd550-8768-48e5-a278-6c5208be6410_962x1056.png)
 
 *Where Claude Platform sits inside of Anthropic*
+
+### The largest part: planning
+
+In this project, Katelyn said the single biggest matter was planning:
+
+> Of course, we did some upfront prototyping for Managed Agents: hacking and spiking things. But prototyping itself was more about understanding the requirements.
+
+Post-planning, when the project officially kicked off, a PRD (product requirements document) was created:
+
+> **Just like before, we had a PRD, it was a Google Doc.** We used a Google Doc because we needed to coordinate all interested people. This has not gone away.
+>
+> Similarly, my product counterpart and I run product reviews.”
+
+### Most tokens no longer spent on implementation
+
+**Thariq:**
+
+> “We see that few tokens are spent on actual implementation. Most are spent on discovery of unknowns, prototyping, mocking, and then in verification and testing.”
+
+### Being “in the zone” has changed
+
+Jarred was a standout programmer pre-AI, and has spent a lot of his time “locked in” on writing code. Now that AI writes most of his code, I asked if he still gets “in the zone.” He told me:
+
+> Another thing I like is that I can be away from my computer, and things are still happening. For example, I can be on a run and just check how the agent running in the background is doing.
+
+## Will AI replace software engineering?
+
+In February 2025, Anthropic CEO Dario Amodei [made an eye-catching prediction](https://www.youtube.com/watch?v=68ylaeBbdsg), saying: “coding is going away first, then all of software engineering”. His comment:
+
+> “I think coding is going away first, done by the AI models first. And the broader task of software engineering will take longer. Doing that end-to-end \\[AI replacing software engineering\\] is going to happen as well.
+
+## Takeaways
 
 Today, Anthropic generates five times more revenue per employee than Big Tech.
 
@@ -153,6 +192,7 @@ class Block:
     text: str
     url: str = ""
     alt: str = ""
+    quote_id: int | None = None  # shared by the paragraphs of one block quote
 
 
 @dataclass
@@ -160,6 +200,8 @@ class SpokenUnit:
     kind: str  # prose, list_item, quote, image_narration
     text: str
     preceding_ends_with_colon: bool = False
+    speaker: Speaker | None = None
+    voice: str = ""  # empty means the narrator's voice
 
 
 def strip_frontmatter(raw: str) -> str:
@@ -193,6 +235,8 @@ def parse_blocks(md: str) -> list[Block]:
     blocks: list[Block] = []
     para: list[str] = []
     in_code = False
+    in_quote = False
+    quote_count = 0
 
     def flush() -> None:
         if para:
@@ -201,6 +245,9 @@ def parse_blocks(md: str) -> list[Block]:
 
     for raw in md.replace("\r\n", "\n").split("\n"):
         line = raw.strip()
+        was_in_quote, in_quote = in_quote, not in_code and line.startswith(">")
+        if in_quote and not was_in_quote:
+            quote_count += 1
         if in_code:
             if line.startswith("```"):
                 in_code = False
@@ -230,7 +277,7 @@ def parse_blocks(md: str) -> list[Block]:
             flush()
             q = line[1:].strip()
             if q:
-                blocks.append(Block(kind="quote", text=q))
+                blocks.append(Block(kind="quote", text=q, quote_id=quote_count))
             continue
         bm = re.match(r"^[-*+]\s+(.*)$", line)
         if bm:
@@ -456,11 +503,48 @@ def narrate_diagram_or_chart(
     return text
 
 
+def ask_gemma(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+    """Send a text prompt to the local Gemma model and return its JSON reply."""
+    if prompt in SPEAKER_REPLY_CACHE:
+        return SPEAKER_REPLY_CACHE[prompt]
+
+    import litert_lm
+
+    engine = get_litert_engine()
+    with _litert_lock:
+        with engine.create_conversation(
+            sampler_config=litert_lm.SamplerConfig(temperature=0.0, top_k=1),
+            constrained_decoding_config=litert_lm.ConstrainedDecodingConfig(
+                provider=litert_lm.LiteRtLmConstraintProviderType.LL_GUIDANCE
+            ),
+        ) as conv:
+            reply = conv.send_message(
+                litert_lm.Message.user([litert_lm.Content.Text(prompt)]),
+                response_format=litert_lm.ResponseFormat.json(schema),
+                max_output_tokens=64,
+            )
+    result = json.loads("".join(c["text"] for c in reply["content"] if c.get("type") == "text"))
+    SPEAKER_REPLY_CACHE[prompt] = result
+    return result
+
+
+def find_quote_speakers(markdown_text: str) -> dict[int, Speaker]:
+    passages: list[Passage] = []
+    section = 0
+    for b in parse_blocks(markdown_text):
+        if b.kind == "heading":
+            section += 1
+        elif b.kind not in ("image", "rule"):
+            passages.append(Passage(text=strip_inline_md(b.text), quote_id=b.quote_id, section=section))
+    return identify_speakers(passages, ask_gemma)
+
+
 def build_narration_plan(
     markdown_text: str,
     *,
     list_style: str,
     image_mode: str,
+    speakers: dict[int, Speaker] | None = None,
 ) -> tuple[list[SpokenUnit], list[dict[str, Any]], int]:
     """Convert Markdown into spoken units, image gate report, and count of skipped captions."""
     blocks = parse_blocks(markdown_text)
@@ -497,11 +581,14 @@ def build_narration_plan(
         if b.kind == "quote":
             plain = strip_inline_md(b.text)
             if plain:
+                speaker = (speakers or {}).get(b.quote_id)
                 units.append(
                     SpokenUnit(
                         kind="quote",
                         text=plain,
                         preceding_ends_with_colon=last_prose_text.rstrip().endswith(":"),
+                        speaker=speaker,
+                        voice=QUOTE_VOICES.get(speaker.gender, "") if speaker else "",
                     )
                 )
             i += 1
@@ -764,6 +851,7 @@ def synthesize_units(units: list[SpokenUnit], *, tts_model: str, quote_style: st
 
     with _tts_lock:
         for idx, unit in enumerate(units):
+            voice = unit.voice or tts_model
             prev_kind = units[idx - 1].kind if idx > 0 else None
             next_kind = units[idx + 1].kind if idx + 1 < len(units) else None
             entering_quote = unit.kind == "quote" and prev_kind != "quote"
@@ -787,19 +875,19 @@ def synthesize_units(units: list[SpokenUnit], *, tts_model: str, quote_style: st
             is_quote_cue = unit.kind == "quote" and quote_style == "model_cue"
             if entering_quote and quote_style == "smart_verbal" and not unit.preceding_ends_with_colon:
                 spoken = f"Quoting: {spoken}"
-            if is_quote_cue and tts_model.startswith("fish"):
+            if is_quote_cue and voice.startswith("fish"):
                 spoken = f"[softly, reflective] {spoken}"
 
-            if tts_model == "caramel-female":
+            if voice == "caramel-female":
                 wav = _synth_caramel(spoken, voice="caramel-2-female", is_quote_cue=is_quote_cue, seed_base=seed_cursor)
-            elif tts_model == "caramel-male":
+            elif voice == "caramel-male":
                 wav = _synth_caramel(spoken, voice="caramel-2-male", is_quote_cue=is_quote_cue, seed_base=seed_cursor)
-            elif tts_model in ("fish-auto", "fish-worker"):
+            elif voice in ("fish-auto", "fish-worker"):
                 wav = _synth_fish_auto(spoken)
-            elif tts_model == "fish-mlx":
+            elif voice == "fish-mlx":
                 wav = _synth_fish_mlx(spoken)
-            elif tts_model.startswith("fish-hifi:"):
-                slug = tts_model.split(":", 1)[1]
+            elif voice.startswith("fish-hifi:"):
+                slug = voice.split(":", 1)[1]
                 voice_entry = next((v for v in load_hifi_voices() if v.get("slug") == slug), None)
                 if voice_entry is None:
                     raise ValueError(f"Hi-Fi voice not found: {slug}")
@@ -809,7 +897,7 @@ def synthesize_units(units: list[SpokenUnit], *, tts_model: str, quote_style: st
                     ref_text_override=voice_entry["ref_text"],
                 )
             else:
-                raise ValueError(f"Unknown TTS model: {tts_model}")
+                raise ValueError(f"Unknown TTS model: {voice}")
             seed_cursor += 17
 
             if unit.kind == "quote" and quote_style == "eq_tempo":
@@ -1018,6 +1106,11 @@ async function loadSample(kind) {
 """
 
 
+def voice_label(voice: str) -> str:
+    slug = voice.removeprefix("fish-hifi:")
+    return next((v["label"] for v in load_hifi_voices() if v.get("slug") == slug), "narrator's voice")
+
+
 def render_result(
     units: list[SpokenUnit],
     image_report: list[dict[str, Any]],
@@ -1027,8 +1120,16 @@ def render_result(
     audio_duration: float | None = None,
     elapsed_sec: float | None = None,
     tts_model: str = "",
+    speaker_error: str = "",
 ) -> Div:
     blocks = []
+    if speaker_error:
+        blocks.append(
+            Div(
+                f"Could not identify who is quoted, so the narrator's voice reads the quotes: {speaker_error}",
+                cls="card error-box",
+            )
+        )
 
     if audio_id:
         blocks.append(
@@ -1080,6 +1181,8 @@ def render_result(
     unit_els = []
     for u in units:
         tag = {"prose": "", "list_item": "list", "quote": "quote", "image_narration": "diagram/chart"}[u.kind]
+        if u.speaker:
+            tag = f"quote: {u.speaker.name}, {u.speaker.gender}, {voice_label(u.voice)}"
         unit_els.append(
             Div(
                 Span(tag, cls="unit-tag") if tag else "",
@@ -1107,8 +1210,9 @@ app, rt = fast_app(
 @rt("/")
 def index():
     hifi_options = [
-        Option(v["label"], value=f"fish-hifi:{v['slug']}")
+        Option(v["label"], value=value, selected=value == DEFAULT_NARRATOR_VOICE)
         for v in load_hifi_voices()
+        for value in [f"fish-hifi:{v['slug']}"]
     ]
     return Html(
         Head(
@@ -1143,14 +1247,24 @@ def index():
                         P("Tip: paste or drag an image straight into the text box to embed it.", cls="hint", style="margin:6px 0 0;"),
                         Div(
                             Div(
-                                Label("Voice model", fr="tts-model"),
+                                Label("Narrator voice", fr="tts-model"),
                                 Select(
-                                    Option("Caramel-2 Female (local MLX)", value="caramel-female", selected=True),
+                                    Option("Caramel-2 Female (local MLX)", value="caramel-female"),
                                     Option("Caramel-2 Male (local MLX)", value="caramel-male"),
                                     Option("Fish Audio Drama 3 (default ref)", value="fish-auto"),
                                     *hifi_options,
                                     id="tts-model",
                                     name="tts_model",
+                                ),
+                                cls="field",
+                            ),
+                            Div(
+                                Label("Quote voices", fr="quote-voices"),
+                                Select(
+                                    Option("By speaker (Helen Taylor / Phil Benson)", value="by_speaker", selected=True),
+                                    Option("Same as narrator", value="narrator"),
+                                    id="quote-voices",
+                                    name="quote_voices",
                                 ),
                                 cls="field",
                             ),
@@ -1265,6 +1379,16 @@ def serve_audio(audio_id: str):
     return Response(data, media_type="audio/wav")
 
 
+def speakers_for_form(form: Any, source_text: str) -> tuple[dict[int, Speaker], str]:
+    """Return the quote speakers if the form asks for them, and an error message if they could not be found."""
+    if str(form.get("quote_voices") or "by_speaker") != "by_speaker":
+        return {}, ""
+    try:
+        return find_quote_speakers(source_text), ""
+    except Exception as exc:
+        return {}, str(exc)
+
+
 @rt("/preview", methods=["POST"])
 async def preview_script(request: Request):
     form = await request.form()
@@ -1272,10 +1396,11 @@ async def preview_script(request: Request):
     list_style = str(form.get("list_style") or "digits")
     image_mode = str(form.get("image_mode") or "litert")
     try:
+        speakers, speaker_error = speakers_for_form(form, source_text)
         units, image_report, skipped_captions = build_narration_plan(
-            source_text, list_style=list_style, image_mode=image_mode
+            source_text, list_style=list_style, image_mode=image_mode, speakers=speakers
         )
-        return render_result(units, image_report, skipped_captions)
+        return render_result(units, image_report, skipped_captions, speaker_error=speaker_error)
     except Exception as exc:
         return Div(Div(f"Preview failed: {exc}", cls="error-box"), id="result")
 
@@ -1284,14 +1409,15 @@ async def preview_script(request: Request):
 async def narrate(request: Request):
     form = await request.form()
     source_text = str(form.get("source_text") or "")
-    tts_model = str(form.get("tts_model") or "caramel-female")
+    tts_model = str(form.get("tts_model") or DEFAULT_NARRATOR_VOICE)
     list_style = str(form.get("list_style") or "digits")
     quote_style = str(form.get("quote_style") or "eq_tempo")
     image_mode = str(form.get("image_mode") or "litert")
     try:
         t0 = time.perf_counter()
+        speakers, speaker_error = speakers_for_form(form, source_text)
         units, image_report, skipped_captions = build_narration_plan(
-            source_text, list_style=list_style, image_mode=image_mode
+            source_text, list_style=list_style, image_mode=image_mode, speakers=speakers
         )
         wav_bytes = synthesize_units(units, tts_model=tts_model, quote_style=quote_style)
         elapsed = time.perf_counter() - t0
@@ -1308,6 +1434,7 @@ async def narrate(request: Request):
             audio_duration=_wav_duration(wav_bytes),
             elapsed_sec=elapsed,
             tts_model=tts_model,
+            speaker_error=speaker_error,
         )
     except Exception as exc:
         return Div(Div(f"Narration failed: {exc}", cls="error-box"), id="result")
