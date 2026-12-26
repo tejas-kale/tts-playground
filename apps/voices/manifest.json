@@ -1,0 +1,38 @@
+[
+  {
+    "speaker_id": "92",
+    "slug": "cori_samuel",
+    "label": "Fish: Cori Samuel (British F)",
+    "wav": "cori_samuel.wav",
+    "duration_s": 11.44,
+    "sample_rate": 44100,
+    "ref_text": "and in the silence Mr Verloc heard against a window-pane the faint buzzing of a fly\u2014his first fly of the year\u2014heralding better than any number of swallows the approach of spring."
+  },
+  {
+    "speaker_id": "6097",
+    "slug": "phil_benson",
+    "label": "Fish: Phil Benson (British M)",
+    "wav": "phil_benson.wav",
+    "duration_s": 12.72,
+    "sample_rate": 44100,
+    "ref_text": "The reduction of expense which would result from this appointment would be much more than adequate to the increased expense incurred by the appointment and remuneration of a gentleman of probity and respectability to this office."
+  },
+  {
+    "speaker_id": "9136",
+    "slug": "helen_taylor",
+    "label": "Fish: Helen Taylor (British F)",
+    "wav": "helen_taylor.wav",
+    "duration_s": 11.74,
+    "sample_rate": 44100,
+    "ref_text": "Who has not remarked the readiness with which the closest of friends and honestest of men suspect and accuse each other of cheating when they fall out on money matters?"
+  },
+  {
+    "speaker_id": "9017",
+    "slug": "john_van_stan",
+    "label": "Fish: John Van Stan (US M)",
+    "wav": "john_van_stan.wav",
+    "duration_s": 12.14,
+    "sample_rate": 44100,
+    "ref_text": "Whilst, however, the horses were climbing the steep acclivity which leads from the river to the castle, several shop-boys approached the last horse, from whose saddle-bow a number of birds were suspended by the beak."
+  }
+]

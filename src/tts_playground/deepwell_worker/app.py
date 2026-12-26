@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import re
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -13,6 +15,11 @@ from pydantic import BaseModel, Field
 
 from tts_playground.deepwell_worker.audio import is_ffmpeg_available, split_paragraphs
 from tts_playground.deepwell_worker.config import WorkerConfig, load_worker_config
+from tts_playground.deepwell_worker.image_describer import (
+    GemmaImageDescriber,
+    ImageDescriptionError,
+    ImageModelUnavailableError,
+)
 from tts_playground.deepwell_worker.jobs import JobManager, JobRecord
 from tts_playground.deepwell_worker.synthesizer import FishDramaSynthesizer, is_mlx_available
 
@@ -46,6 +53,18 @@ class SubmitJobRequest(BaseModel):
     )
 
 
+class DescribeImageRequest(BaseModel):
+    image_base64: str = Field(min_length=1, description="Base64-encoded PNG or JPEG image.")
+    preceding_paragraph: str = Field(
+        default="",
+        description="Article paragraph before the image. Passed to the model as quoted data.",
+    )
+    caption: str = Field(
+        default="",
+        description="Image caption. Passed to the model as quoted data.",
+    )
+
+
 def create_worker_app(
     config: WorkerConfig | None = None,
     *,
@@ -54,6 +73,7 @@ def create_worker_app(
     sleep_inhibitor: Any | None = None,
     mlx_available_fn: Callable[[], bool] | None = None,
     ffmpeg_available_fn: Callable[[], bool] | None = None,
+    image_describer: GemmaImageDescriber | None = None,
 ) -> FastAPI:
     """Create the isolated FastAPI application for the Deepwell local narration worker."""
     cfg = config or load_worker_config()
@@ -69,6 +89,9 @@ def create_worker_app(
         synthesizer=synthesizer,
         sleep_inhibitor=sleep_inhibitor,
     )
+    describer = image_describer or GemmaImageDescriber(
+        idle_unload_seconds=cfg.model_idle_unload_seconds
+    )
 
     def _require_job(job_id: str) -> JobRecord:
         record = manager.get(job_id)
@@ -82,6 +105,7 @@ def create_worker_app(
             yield
         finally:
             manager.shutdown()
+            describer.unload()
 
     app = FastAPI(
         title="Deepwell Local TTS Worker",
@@ -150,6 +174,8 @@ def create_worker_app(
                 detail="Input contains no non-empty paragraphs.",
             )
 
+        # Deepwell describes an article's images before it sends speech, so Gemma's memory can go to Fish.
+        describer.unload()
         record = manager.submit(
             item_id=item_id,
             title=req.title,
@@ -164,6 +190,23 @@ def create_worker_app(
             "total_paragraphs": record.total_paragraphs,
             "status_url": f"/jobs/{record.job_id}",
         }
+
+    @app.post("/images/describe")
+    def describe_image(req: DescribeImageRequest) -> dict[str, Any]:
+        try:
+            image = base64.b64decode(req.image_base64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="image_base64 is not valid base64.") from exc
+        try:
+            return describer.describe(
+                image,
+                preceding_paragraph=req.preceding_paragraph,
+                caption=req.caption,
+            )
+        except ImageModelUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ImageDescriptionError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.get("/jobs/{job_id}")
     def get_job(job_id: str) -> dict[str, Any]:
