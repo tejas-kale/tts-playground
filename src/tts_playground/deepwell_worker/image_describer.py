@@ -91,7 +91,7 @@ def default_engine_loader() -> Any:
 
 def run_gemma_json(
     engine: Any,
-    image: bytes,
+    image: bytes | None,
     prompt: str,
     schema: dict[str, Any],
     sampler: dict[str, Any],
@@ -107,12 +107,15 @@ def run_gemma_json(
     ) as conversation:
         reply = conversation.send_message(
             litert_lm.Message.user(
-                [litert_lm.Content.ImageBytes(image), litert_lm.Content.Text(prompt)]
+                ([litert_lm.Content.ImageBytes(image)] if image is not None else []) + [litert_lm.Content.Text(prompt)]
             ),
             response_format=litert_lm.ResponseFormat.json(schema),
             max_output_tokens=MAX_OUTPUT_TOKENS,
         )
     return "".join(c["text"] for c in reply["content"] if c.get("type") == "text").strip()
+
+
+from tts_playground.quote_speakers import Passage, Speaker, identify_speakers
 
 
 class GemmaImageDescriber:
@@ -136,6 +139,20 @@ class GemmaImageDescriber:
         self._engine: Any = None
         self._last_used = 0.0
         self._idle_timer: threading.Timer | None = None
+
+    def speakers(self, passages: list[Passage]) -> dict[int, Speaker]:
+        with self._lock:
+            self._cancel_idle_timer()
+            engine = self._load_engine()
+
+            def ask(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+                return self._ask(engine, None, prompt, schema, {"temperature": 0.0, "top_k": 1})
+
+            try:
+                return identify_speakers(passages, ask)
+            finally:
+                self._last_used = time.monotonic()
+                self._schedule_idle_unload()
 
     def describe(self, image: bytes, *, preceding_paragraph: str = "", caption: str = "") -> dict[str, Any]:
         with self._lock:
@@ -191,12 +208,12 @@ class GemmaImageDescriber:
         }
 
     def _ask(
-        self, engine: Any, image: bytes, prompt: str, schema: dict[str, Any], sampler: dict[str, Any]
+        self, engine: Any, image: bytes | None, prompt: str, schema: dict[str, Any], sampler: dict[str, Any]
     ) -> dict[str, Any]:
         try:
             text = self._generate(engine, image, prompt, schema, sampler)
         except Exception as exc:
-            raise ImageDescriptionError(f"Gemma could not read the image: {exc}") from exc
+            raise ImageDescriptionError(f"Gemma inference failed: {exc}") from exc
         return _parse_reply(text, schema)
 
     def _load_engine(self) -> Any:

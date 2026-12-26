@@ -102,6 +102,7 @@ class JobRecord:
     paragraphs: list[str]
     output_codec: str
     fish_settings: dict[str, Any]
+    config: WorkerConfig | None = None
     title: str | None = None
     state: str = "queued"
     completed_paragraphs: int = 0
@@ -186,9 +187,11 @@ class JobManager:
         paragraphs: list[str],
         output_codec: str | None = None,
         title: str | None = None,
+        config: WorkerConfig | None = None,
     ) -> JobRecord:
+        config = config or self._config
         codec = output_codec or self._config.output_codec
-        fish_settings = self._config.fish_settings_snapshot()
+        fish_settings = config.fish_settings_snapshot()
         fish_settings["output_codec"] = codec
         clean_title = title.strip() if title and title.strip() else None
 
@@ -199,6 +202,7 @@ class JobManager:
             paragraphs=list(paragraphs),
             output_codec=codec,
             fish_settings=fish_settings,
+            config=config,
             total_paragraphs=len(paragraphs),
         )
         with self._lock:
@@ -350,7 +354,7 @@ class JobManager:
                     return
                 para_started = time.monotonic()
                 cleaned_para = strip_markdown_emphasis(para)
-                chunks = self._synthesizer.synthesize_paragraph(cleaned_para, self._config)
+                chunks = self._synthesizer.synthesize_paragraph(cleaned_para, job.config or self._config)
                 para_elapsed = time.monotonic() - para_started
                 paragraph_chunk_wavs.append(chunks)
                 with self._lock:

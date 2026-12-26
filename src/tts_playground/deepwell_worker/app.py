@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from pathlib import Path
+import json
+
+from tts_playground.quote_speakers import Passage
+
+
 import base64
 import binascii
 import re
@@ -33,7 +40,24 @@ def _content_disposition(stem: str, ext: str) -> str:
     return f'attachment; filename="{ascii_stem}.{ext}"; filename*=UTF-8\'\'{utf8_filename}'
 
 
+class QuoteRequest(BaseModel):
+    passages: list[Passage]
+
+
+VOICE_FOLDER = Path(__file__).resolve().parents[3] / "apps" / "voices"
+
+
+def voice_config(config: WorkerConfig, voice: str | None) -> WorkerConfig:
+    if voice is None:
+        return config
+    for entry in json.loads((VOICE_FOLDER / "manifest.json").read_text()):
+        if entry["slug"] == voice:
+            return replace(config, ref_audio_path=str(VOICE_FOLDER / entry["wav"]), ref_text=entry["ref_text"])
+    raise HTTPException(422, detail=f"Unknown voice: {voice}")
+
+
 class SubmitJobRequest(BaseModel):
+    voice: str | None = None
     item_id: str = Field(min_length=1, description="Stable Deepwell item identifier.")
     title: str | None = Field(
         default=None,
@@ -146,7 +170,8 @@ def create_worker_app(
         if not item_id:
             raise HTTPException(status_code=422, detail="item_id must not be blank.")
 
-        ref_status = cfg.reference_clip_status()
+        job_config = voice_config(cfg, req.voice)
+        ref_status = job_config.reference_clip_status()
         if not ref_status["ready"]:
             missing: list[str] = []
             if not ref_status["available"]:
@@ -181,6 +206,7 @@ def create_worker_app(
             title=req.title,
             paragraphs=paragraphs,
             output_codec=req.output_codec,
+            config=job_config,
         )
         return {
             "job_id": record.job_id,
@@ -190,6 +216,15 @@ def create_worker_app(
             "total_paragraphs": record.total_paragraphs,
             "status_url": f"/jobs/{record.job_id}",
         }
+
+    @app.post("/quotes/speakers")
+    def speakers(req: QuoteRequest) -> dict:
+        try:
+            return describer.speakers(req.passages)
+        except ImageModelUnavailableError as exc:
+            raise HTTPException(503, detail=str(exc)) from exc
+        except ImageDescriptionError as exc:
+            raise HTTPException(502, detail=str(exc)) from exc
 
     @app.post("/images/describe")
     def describe_image(req: DescribeImageRequest) -> dict[str, Any]:

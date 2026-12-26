@@ -89,3 +89,15 @@ launchctl bootout gui/$(id -u)/com.tejaskale.deepwell-tts-worker
 - `GET /jobs/{job_id}/audio`: download the stitched compressed MP3 or M4A file.
 - `GET /jobs/{job_id}/audio/{paragraph_index}`: download one paragraph's compressed audio file.
 - `POST /images/describe`: submit `{"image_base64": "...", "preceding_paragraph": "...", "caption": "..."}` with a PNG or JPEG (the last two are optional). Gemma 4 E2B classifies the image, then describes it if it is a chart, diagram or screenshot without a prominent person or animal. Returns `category`, `has_prominent_human_or_animal`, `should_narrate`, `reason` and `narration` (`null` for skipped images). Returns `503` if the model cannot be loaded and `502` if it cannot read the image or gives an unusable reply. The article text goes to the model as quoted JSON data.
+
+## Quote voices
+
+Copy the authorised Helen Taylor and Phil Benson reference clips from the studio into
+`apps/voices/helen_taylor.wav` and `apps/voices/phil_benson.wav` in the worker checkout.
+Use the recordings that match the transcripts in `apps/voices/manifest.json`.
+Git ignores WAV files. Restart the worker after updating the installation.
+
+Send `{"passages":[{"text":"Helen said:"},{"text":"Hello","quote_id":1}]}` to
+`POST /quotes/speakers`. The response maps quote IDs to names and genders.
+Send `voice` with a manifest slug in `POST /jobs` to select a clip for one job.
+Omit it to use the configured narrator.
