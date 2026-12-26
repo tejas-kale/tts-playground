@@ -213,7 +213,7 @@ class GemmaImageDescriber:
         try:
             text = self._generate(engine, image, prompt, schema, sampler)
         except Exception as exc:
-            raise ImageDescriptionError(f"Gemma could not read the image: {exc}") from exc
+            raise ImageDescriptionError(f"Gemma inference failed: {exc}") from exc
         return _parse_reply(text, schema)
 
     def _load_engine(self) -> Any:

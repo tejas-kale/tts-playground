@@ -150,6 +150,35 @@ class TestDeepwellWorkerHealth(_WorkerTestBase):
 
 
 class TestDeepwellWorkerJobLifecycle(_WorkerTestBase):
+    def test_job_voice_is_scoped_to_one_submission(self):
+        from unittest.mock import patch
+        from tts_playground.deepwell_worker import app as worker_app
+
+        references = []
+
+        class RecordingModel:
+            sample_rate = 44100
+
+            def generate(self, text, ref_audio=None, **kwargs):
+                references.append(ref_audio)
+                yield SimpleNamespace(audio=_FakeArray(_sine_samples(0.5)), sample_rate=44100)
+
+        folder = self.ref_clip.parent
+        for slug in ("helen_taylor", "phil_benson"):
+            (folder / f"{slug}.wav").write_bytes(self.ref_clip.read_bytes())
+        (folder / "manifest.json").write_bytes((worker_app.VOICE_FOLDER / "manifest.json").read_bytes())
+        app = create_worker_app(self._config(), model_loader=lambda _: RecordingModel(),
+                                mlx_available_fn=lambda: True, ffmpeg_available_fn=lambda: True)
+        with patch.object(worker_app, "VOICE_FOLDER", folder), TestClient(app) as client:
+            for voice in ("helen_taylor", "phil_benson", None):
+                payload = {"item_id": "article", "text": "Hello."}
+                if voice:
+                    payload["voice"] = voice
+                reply = client.post("/jobs", json=payload)
+                assert reply.status_code == 202
+                _wait_for_job(client, reply.json()["job_id"])
+        assert references == [str(folder / "helen_taylor.wav"), str(folder / "phil_benson.wav"), str(self.ref_clip)]
+
     def test_full_job_lifecycle_mp3_and_m4a_preserves_drama3_tags_and_unicode_item_id(self) -> None:
         generate_calls: list[dict[str, object]] = []
 

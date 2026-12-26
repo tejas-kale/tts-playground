@@ -44,13 +44,15 @@ class QuoteRequest(BaseModel):
     passages: list[Passage]
 
 
+VOICE_FOLDER = Path(__file__).resolve().parents[3] / "apps" / "voices"
+
+
 def voice_config(config: WorkerConfig, voice: str | None) -> WorkerConfig:
     if voice is None:
         return config
-    folder = Path(__file__).resolve().parents[3] / "apps" / "voices"
-    for entry in json.loads((folder / "manifest.json").read_text()):
+    for entry in json.loads((VOICE_FOLDER / "manifest.json").read_text()):
         if entry["slug"] == voice:
-            return replace(config, ref_audio_path=str(folder / entry["wav"]), ref_text=entry["ref_text"])
+            return replace(config, ref_audio_path=str(VOICE_FOLDER / entry["wav"]), ref_text=entry["ref_text"])
     raise HTTPException(422, detail=f"Unknown voice: {voice}")
 
 
