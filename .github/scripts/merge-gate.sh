@@ -31,7 +31,13 @@ stuck() {
   if ! has_label needs-human; then
     gh pr edit "$pr" -R "$repo" --add-label needs-human >/dev/null
     gh pr comment "$pr" -R "$repo" --body "<!-- agent-queue:stuck agent=merge-gate -->
-@$owner merge-gate stopped this PR: $1" >/dev/null
+@$owner merge-gate stopped this PR: $1
+
+After reviewing it, land it with the command below. It skips every gate check, including CI.
+
+\`\`\`bash
+gh workflow run merge-gate -R $repo -f pr=$pr
+\`\`\`" >/dev/null
   fi
   exit 0
 }
