@@ -51,16 +51,12 @@ if [[ $(jq -r .isCrossRepository <<<"$json") == true ||
   exit 0
 fi
 writer="${BASH_REMATCH[1]}"
-case $writer in
-  claude) reviewer=codex ;;
-  codex) reviewer=claude ;;
-  antigravity) reviewer=codex ;;
-esac
+reviewer=pi   # Pi reviews for every writer (review-diff --reviewer pi)
 
 if has_label needs-human; then set_status failure "Labelled needs-human"; exit 0; fi
 if ! has_label review-addressed; then set_status pending "Waiting for review and fix"; exit 0; fi
 
-# 1. Review trail: the paired reviewer's review, then the writer's reply, both by the owner account.
+# 1. Review trail: Pi's review, then the writer's reply, both by the owner account.
 review=$(jq -c --arg o "$owner" --arg m "<!-- agent-queue:review reviewer=$reviewer -->" \
   '[.comments[] | select(.author.login == $o and (.body | startswith($m)))] | first // empty' <<<"$json")
 [[ -n $review ]] || stuck "no review comment from $reviewer"
